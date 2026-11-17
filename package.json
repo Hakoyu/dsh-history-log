@@ -1,0 +1,41 @@
+{
+  "name": "@local/dsh-history-log",
+  "version": "0.6.2",
+  "private": true,
+  "description": "Turn-by-turn conversation history for a DSH workspace: automatic <historylogs> injection once per user turn, returned from agent/pre-step as one decision.messages entry so the host writes it at the newest position of the request (source kind=dsh-history-log, form=recall) while the previous block is retired inside the same step by an empty developer/message (form=recall-retired); a session.append + surfaceOp:replace fallback covers hosts without decision.messages, fixed English preamble, configurable time format (default HH:MM:SS), multiple records per turn, recent multi-day history_read view (empty days shown as 无, truncation reported), history_add / history_read / history_list / history_search / history_status, searchable entry bodies by keyword or regex (date range, limit, newest/oldest order, totalHits and scan truncation reported), plus a settings-panel section for all of it",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "test/"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings-shell",
+        "@deepseek-ai/dsh-client-ui-settings-general",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

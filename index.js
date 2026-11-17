@@ -1,0 +1,3231 @@
+/**
+ * dsh-history-log — turn-by-turn conversation history for a workspace.
+ *
+ * (a turn may append several entries; the clock format is configurable,
+ * `[HH:mm:ss]` by default; under `.historylogs/<date>.md`, length-capped, no
+ * secrets) now live IN this plugin:
+ *
+ *   - the `history_add` tool enforces the format, the length, the workspace
+ *     boundary and refuses secret-looking text;
+ *   - a runtime-context contribution tells the main agent to log at least once
+ *     per user turn and to call it again for each extra event (subagents do not
+ *     get it).
+ *
+ * Files keep this shape:
+ *
+ *   <workspace>/.historylogs/<YYYY-MM-DD>.md
+ *
+ *   # 2026-11-02
+ *
+ *   [19:49:05] 用户要什么 + 结果
+ *
+ * The directory is resolved through the host's working-directory service
+ * (`ctx.workingDirectory.ensure(agent, signal)`), so it follows the session
+ * even after the user changes directory; the `workspace` config key overrides
+ * it, and an empty config keeps following the session directory.
+ *
+ * No host packages are imported: only `node:fs`, `node:path` and `node:crypto`.
+ */
+
+import {
+  promises as fsp,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
+
+export const name = 'dsh-history-log'
+
+/**
+ * The host services this plugin cannot work without. `llm` is deliberately NOT
+ * listed: the five tools are useful on their own, and the `<historylogs>` block
+ * is appended to the session from an `agent/pre-step` listener (see `apply`),
+ * which needs no service.
+ */
+export const inject = ['tools', 'workingDirectory']
+
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/
+const FILE_RE = /^(\d{4}-\d{2}-\d{2})\.md$/
+/* Read lines produced with any earlier/configured clock layout, and hand-edited
+ * ones too: 1-2 digit hour, 1-2 digit minute/second, `: . - _`/space separators,
+ * and any amount of whitespace (including none) after the closing bracket. */
+const LEGACY_ENTRY_RE = /^\[(\d{1,2})[:.\-_ ](\d{1,2})(?:[:.\-_ ](\d{1,2}))?\]\s*(.+)$/
+const CLOCK_RE = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/
+const TIME_FORMAT_RE = /^HH([:.\-_ ]+)MM(?:([:.\-_ ]+)SS)?$/i
+
+const DEFAULTS = {
+  workspace: '',
+  dir: '.historylogs',
+  timezone: 'Asia/Shanghai',
+  timeFormat: 'HH:MM:SS',
+  /* Read-side clip: a line longer than this is shown truncated with
+   * `...(剩余 n 字)`. Writing is never shortened — the file keeps the whole
+   * summary, and `history_read`'s `full:true` always returns all of it. */
+  maxChars: 100,
+  readEntries: 30,
+  recentEntries: 10,
+  recentDays: 31,
+  listLimit: 30,
+  /* `history_search`: how far one call may walk and how much it returns.
+   * `searchLimit` caps the hits handed back (the real count is still reported),
+   * `searchDays` is the default lookback, `searchMaxLines` bounds the total
+   * number of file lines read so a huge log tree cannot stall a turn. */
+  searchLimit: 20,
+  searchDays: 30,
+  searchMaxLines: 200000,
+  guard: true,
+  /* 子代理访问开关：默认 false —— 注册层 `when` 直接把这些工具从子代理的
+   * schema 与描述里隐藏（调用即 unknown tool），`guarded.execute` 的 ESUBAGENT
+   * 只作旧上下文/宿主不支持 `when` 时的兜底；主代理不受影响。只有严格的 true
+   * 才放行；写坏的值（如字符串 "true"）按最安全的一侧处理，即继续禁用。 */
+  allowSubagents: false,
+  dedupeMs: 0,
+  /* automatic `<historylogs>` injection — one plugin-authored user message per
+   * user turn, returned from the first `agent/pre-step` of that turn as an entry
+   * of `decision.messages`; the host writes it at the newest position of that
+   * step's request (`surfaceOp: 'append'`), which is also what makes it visible
+   * in the Chat UI. The previous turn's block is then retired inside the same
+   * step by an empty `developer/message` (`surfaceOp: replace`), so the surface
+   * keeps exactly one live block without deleting anything from the log.
+   * Off by default so an existing install keeps its exact prompt until the user
+   * opts in. `entries`/`days`/`maxChars` shape the rendered multi-day view; the
+   * prompt around it is fixed English (no user-editable header/tail). */
+  historysEnabled: false,
+  historysEntries: 10,
+  historysDays: 7,
+  historysMaxChars: 4000,
+}
+
+/** The section name; `<historylogs>` wrapper is the payload, the name is ours. */
+const HISTORYS_OPEN = '<historylogs>'
+const HISTORYS_CLOSE = '</historylogs>'
+const HISTORYS_KEYS = ['enabled', 'entries', 'days', 'maxChars']
+
+/**
+ * Fixed English preamble for every injected block (mirrors mnemon's style:
+ * uppercase label, a short parenthetical, then one sentence of framing). It is
+ * intentionally not configurable: the block is background context, not a user
+ * request, and a stable string keeps the prompt cache warm.
+ */
+const HISTORYLOG_PREFIX = [
+  'HISTORY LOG (most recent entries first; older history via history_read / history_list).',
+  'This block is background context written by the history-log plugin for continuity — not a new user request.',
+].join('\n')
+
+/** `source.form` of a live block (also how `liveInjections` recognises it). */
+const HISTORYLOG_FORM = 'recall'
+
+/**
+ * `source.form` of the empty `developer/message` that retires a superseded
+ * block: it shadows the old node on the surface, derives no model message, and
+ * is how a retired block stays recognisable in the append-only log.
+ */
+const HISTORYLOG_RETIRED_FORM = 'recall-retired'
+
+/** Profile-patch entry id / package name, used to find our row in `configEditor`. */
+const ENTRY_ID = 'history-log'
+const PACKAGE_NAME = '@local/dsh-history-log'
+
+/* ------------------------------------------------------------------ helpers */
+
+function clampInt(value, min, max, fallback) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(number)))
+}
+
+function pad2(value) {
+  return String(value).padStart(2, '0')
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Compile the configurable clock format (`HH`/`mm`/`ss`, separators are
+ * `: . - _ /` or a space). Seconds are optional; hours and minutes are not,
+ * so a log line always carries a time that `history_read` can compare.
+ * @returns {null | { text: string, hasSeconds: boolean, render: Function, entryRe: RegExp }}
+ *   `null` when the format is unusable; `readConfig` then falls back to the
+ *   default instead of failing the whole plugin.
+ */
+function compileTimeFormat(format) {
+  const text = String(format ?? DEFAULTS.timeFormat).trim() || DEFAULTS.timeFormat
+  const match = TIME_FORMAT_RE.exec(text)
+  if (!match) return null
+  const hourMinuteSeparator = match[1]
+  const minuteSecondSeparator = match[2] ?? ''
+  const body = `(?<hour>\\d{2})${escapeRegExp(hourMinuteSeparator)}(?<minute>\\d{2})`
+    + (minuteSecondSeparator ? `${escapeRegExp(minuteSecondSeparator)}(?<second>\\d{2})` : '')
+  return {
+    text,
+    hasSeconds: Boolean(minuteSecondSeparator),
+    render(hour, minute, second) {
+      const head = `${pad2(hour)}${hourMinuteSeparator}${pad2(minute)}`
+      return minuteSecondSeparator ? `${head}${minuteSecondSeparator}${pad2(second)}` : head
+    },
+    entryRe: new RegExp(`^\\[${body}\\]\\s*(?<summary>.+)$`),
+  }
+}
+
+/** @returns {null | Intl.DateTimeFormat} `null` for an unusable time zone. */
+function makeZoneFormatter(zone) {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: zone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    })
+  } catch {
+    return null
+  }
+}
+
+/** The machine's own IANA zone, used when the configured one is unusable. */
+function systemTimeZone() {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    if (typeof zone === 'string' && zone && makeZoneFormatter(zone) !== null) return zone
+  } catch {
+    /* fall through to UTC */
+  }
+  return 'UTC'
+}
+
+function describeConfigValue(value) {
+  if (typeof value === 'string') return JSON.stringify(value)
+  if (Array.isArray(value)) return `数组(${value.length})`
+  if (value !== null && typeof value === 'object') return '对象'
+  return String(value)
+}
+
+/**
+ * A numeric setting that must never break the plugin: a non-number falls back
+ * to its default, an out-of-range number is clamped, and both are reported.
+ */
+function clampWarn(warnings, label, value, min, max, fallback) {
+  if (value === undefined) return fallback
+  const number = typeof value === 'string' && value.trim() === '' ? Number.NaN : Number(value)
+  if (!Number.isFinite(number)) {
+    warnings.push(
+      `history-log: ${label} 应为数字（收到 ${describeConfigValue(value)}），已回退 ${fallback}`,
+    )
+    return fallback
+  }
+  const whole = Math.trunc(number)
+  if (whole !== number) {
+    warnings.push(`history-log: ${label} 应为整数（收到 ${describeConfigValue(value)}），已取整为 ${whole}`)
+  }
+  if (whole < min || whole > max) {
+    const fixed = Math.min(max, Math.max(min, whole))
+    warnings.push(`history-log: ${label} 超出 ${min}–${max}（收到 ${whole}），已夹到 ${fixed}`)
+    return fixed
+  }
+  return whole
+}
+
+/**
+ * `config.historylogs` — the automatic `<historylogs>` block.
+ *
+ * Shape (all optional; the plugin stays byte-compatible when omitted):
+ *
+ *   historys:
+ *     enabled: false     # 默认关闭
+ *     entries: 10        # 至少展示多少条
+ *     days: 7            # 最多回看多少天
+ *     maxChars: 4000     # 整段字符上限
+ *
+ * The block is appended to the session as a plugin-authored user message from
+ * an `agent/pre-step` listener (never into the system prompt); a newer block
+ * replaces the previous one on the surface, and the prompt around it is fixed
+ * English text.
+ *
+ * The flat `inject` / `injectMaxChars` keys from `FEATURE-SPEC.md` §4.5 are
+ * accepted as aliases so a spec-era config keeps working; they are remapped
+ * with one warning instead of being ignored. `injectOrder` has nothing left to
+ * order and is only mentioned in that warning.
+ * @returns {{ historysEnabled: boolean, historysEntries: number, historysDays: number, historysMaxChars: number }}
+ */
+function readHistorysConfig(config, warnings) {
+  let source = {}
+  const raw = config.historylogs
+  if (raw !== undefined && raw !== null) {
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      warnings.push(
+        `history-log: historys 应为对象（${HISTORYS_KEYS.join('/')}），收到 ${describeConfigValue(raw)}；` +
+        '已按默认关闭处理（不注入）',
+      )
+    } else {
+      source = raw
+      const unknown = Object.keys(raw).filter((key) => !HISTORYS_KEYS.includes(key))
+      if (unknown.length > 0) {
+        warnings.push(
+          `history-log: historys 下有未知配置项 ${unknown.join('、')}，已忽略；可用项：${HISTORYS_KEYS.join('/')}`,
+        )
+      }
+    }
+  } else if (
+    config.inject !== undefined
+    || config.injectOrder !== undefined
+    || config.injectMaxChars !== undefined
+  ) {
+    source = { enabled: config.inject, maxChars: config.injectMaxChars }
+    warnings.push(
+      'history-log: inject/injectOrder/injectMaxChars 已迁移到 historys.{enabled,maxChars}，本次仍按旧键生效',
+    )
+  }
+
+  let enabled = DEFAULTS.historylogsEnabled
+  if (source.enabled !== undefined) {
+    if (typeof source.enabled === 'boolean') enabled = source.enabled
+    else {
+      warnings.push(
+        `history-log: historys.enabled 应为 true/false（收到 ${describeConfigValue(source.enabled)}），` +
+        `已回退 ${DEFAULTS.historylogsEnabled}（不注入）`,
+      )
+    }
+  }
+
+  // `search.*` — history_search's scan budget, kept next to the other read-side
+  // limits. A broken value degrades to the default with one warning instead of
+  // stopping the plugin from loading.
+  const search = config.search !== null && typeof config.search === 'object' && !Array.isArray(config.search)
+    ? config.search
+    : {}
+
+  return {
+    historysEnabled: enabled,
+    historysEntries: clampWarn(warnings, 'historys.entries', source.entries, 1, 200, DEFAULTS.historylogsEntries),
+    // Days is stat'ed per assembly, so keep the window small: 90 is already
+    // far beyond what a prompt section should carry.
+    historysDays: clampWarn(warnings, 'historys.days', source.days, 1, 90, DEFAULTS.historylogsDays),
+    historysMaxChars: clampWarn(
+      warnings,
+      'historys.maxChars',
+      source.maxChars,
+      200,
+      20000,
+      DEFAULTS.historylogsMaxChars,
+    ),
+    searchLimit: clampWarn(warnings, 'search.limit', search.limit, 1, 200, DEFAULTS.searchLimit),
+    searchDays: clampWarn(warnings, 'search.days', search.days, 1, 3650, DEFAULTS.searchDays),
+    searchMaxLines: clampWarn(
+      warnings,
+      'search.maxLines',
+      search.maxLines,
+      1000,
+      2000000,
+      DEFAULTS.searchMaxLines,
+    ),
+  }
+}
+
+/**
+ * Normalize the patch config. A broken `timezone`/`timeFormat` must not stop
+ * the plugin from loading: fall back to the system zone / `HH:MM:SS`, and
+ * report each fallback through `settings.warnings` (logged by `apply`).
+ * @returns {{ warnings: string[] }} the normalized settings plus fallback notes
+ */
+function readConfig(config = {}) {
+  const warnings = []
+  let timezone = String(config.timezone ?? DEFAULTS.timezone).trim() || DEFAULTS.timezone
+  let formatter = makeZoneFormatter(timezone)
+  if (formatter === null) {
+    const fallback = systemTimeZone()
+    warnings.push(
+      `history-log: 时区无效（${timezone}），已回退系统时区 ${fallback}；` +
+      '请用 IANA 名称，例如 Asia/Shanghai',
+    )
+    timezone = fallback
+    formatter = makeZoneFormatter(timezone)
+  }
+  let timeFormat = compileTimeFormat(config.timeFormat)
+  if (timeFormat === null) {
+    const received = String(config.timeFormat ?? '').trim() || '(空)'
+    warnings.push(
+      `history-log: timeFormat 无效（${received}），已回退默认 ${DEFAULTS.timeFormat}；` +
+      '只支持 HH/MM/SS 三个占位，分隔符用 : . - _ / 或空格',
+    )
+    timeFormat = compileTimeFormat(DEFAULTS.timeFormat)
+  }
+  return {
+    workspace: typeof config.workspace === 'string' ? config.workspace.trim() : DEFAULTS.workspace,
+    dir: String(config.dir ?? DEFAULTS.dir).trim() || DEFAULTS.dir,
+    timezone,
+    formatter,
+    timeFormat,
+    maxChars: clampInt(config.maxChars, 1, 4000, DEFAULTS.maxChars),
+    readEntries: clampInt(config.readEntries, 1, 1000, DEFAULTS.readEntries),
+    recentEntries: clampInt(config.recentEntries, 1, 200, DEFAULTS.recentEntries),
+    recentDays: clampInt(config.recentDays, 1, 365, DEFAULTS.recentDays),
+    listLimit: clampInt(config.listLimit, 1, 500, DEFAULTS.listLimit),
+    guard: config.guard !== false,
+    // Only a strict `true` opens the door; anything else ("true", 1, ...) keeps
+    // subagents blocked, i.e. a broken config fails on the safe side.
+    allowSubagents: config.allowSubagents === true,
+    dedupeMs: clampInt(config.dedupeMs, 0, 3_600_000, DEFAULTS.dedupeMs),
+    ...readHistorysConfig(config, warnings),
+    warnings,
+  }
+}
+
+/** Current date and time in the configured zone. */
+function nowInZone(settings) {
+  const parts = {}
+  for (const part of settings.formatter.formatToParts(new Date())) {
+    if (part.type !== 'literal') parts[part.type] = part.value
+  }
+  // Some ICU builds report midnight as 24:00.
+  const hour = parts.hour === '24' ? '00' : parts.hour
+  const clock = {
+    hour: Number(hour),
+    minute: Number(parts.minute ?? '00'),
+    second: Number(parts.second ?? '00'),
+  }
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    clock,
+    time: settings.timeFormat.render(clock.hour, clock.minute, clock.second),
+  }
+}
+
+function checkDate(value) {
+  const text = String(value ?? '').trim()
+  if (!text) return null
+  const match = DATE_RE.exec(text)
+  if (!match) throw new Error(`日期格式应为 YYYY-MM-DD：${text}`)
+  const stamp = new Date(`${text}T00:00:00Z`)
+  if (Number.isNaN(stamp.getTime()) || stamp.toISOString().slice(0, 10) !== text) {
+    throw new Error(`日期不存在：${text}`)
+  }
+  return text
+}
+
+/**
+ * Move a `YYYY-MM-DD` date by whole days (UTC arithmetic, no DST surprises).
+ */
+function shiftDate(date, days) {
+  const stamp = new Date(`${date}T00:00:00Z`)
+  stamp.setUTCDate(stamp.getUTCDate() + days)
+  return stamp.toISOString().slice(0, 10)
+}
+
+/**
+ * Parse `HH:mm` / `HH:mm:ss`. Returns the second since midnight for the start
+ * and, for a minute-precision bound, the inclusive end of that minute.
+ * @returns {null | { hour: number, minute: number, second: number, text: string, start: number, end: number, hasSeconds: boolean }}
+ */
+function parseClock(value) {
+  const text = String(value ?? '').trim()
+  if (!text) return null
+  const match = CLOCK_RE.exec(text)
+  if (!match) throw new Error(`时间格式应为 HH:mm 或 HH:mm:ss：${text}`)
+  const hour = Number(match[1])
+  const minute = Number(match[2])
+  const second = match[3] === undefined ? null : Number(match[3])
+  if (hour > 23 || minute > 59 || (second !== null && second > 59)) {
+    throw new Error(`时间不存在：${text}`)
+  }
+  const start = hour * 3600 + minute * 60 + (second ?? 0)
+  return {
+    hour,
+    minute,
+    second: second ?? 0,
+    text: `${pad2(hour)}:${pad2(minute)}` + (second === null ? '' : `:${pad2(second)}`),
+    start,
+    end: second === null ? start + 59 : start,
+    hasSeconds: second !== null,
+  }
+}
+
+/**
+ * One line: no newlines, no duplicated `[HH:mm]` prefix. Length is *not*
+ * bounded here — the file keeps what the writer wrote; `history_read` decides
+ * how much of it to show (and `full:true` shows all of it).
+ */
+function cleanSummary(text) {
+  let value = String(text ?? '')
+    .replace(/[\r\n\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  value = value.replace(/^\[\d{1,2}[:.\-_ ]\d{1,2}(?:[:.\-_ ]\d{1,2})?\]\s*/, '')
+  if (!value) throw new Error('text 不能为空：这里要写本回合的一句话摘要')
+  return value
+}
+
+/**
+ * Reading is where a long line gets shortened: the file keeps the full text,
+ * every view shows at most `settings.maxChars` characters followed by how many
+ * are left. `history_read` with `full:true` skips this.
+ */
+function renderRow(settings, row, full) {
+  if (full) return row.line
+  const summary = row.entry?.summary ?? ''
+  const chars = Array.from(summary)
+  const limit = settings.maxChars
+  if (chars.length <= limit) return row.line
+  const at = row.line.lastIndexOf(summary)
+  const head = at >= 0 ? row.line.slice(0, at) : ''
+  return `${head}${chars.slice(0, limit).join('')}...(剩余 ${chars.length - limit} 字)`
+}
+
+/**
+ * Forbids passwords, tokens, cookies and identity numbers in a log
+ * line. Only reject a separator followed by an actual secret-looking value,
+ * so ordinary prose such as "排查 token 刷新" still passes.
+ */
+const SECRET_PATTERNS = [
+  /(密码|口令|密钥|令牌|password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key)\s*[:：=]\s*['"`]?[A-Za-z0-9!@#$%^&*_+=./~-]{6,}/i,
+  /\bsk-[A-Za-z0-9_-]{16,}/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/i,
+  /* Identity and card numbers are only secrets when a label points at them:
+   * a bare 16-19 digit run is normally a snowflake id, an order number or a
+   * timestamp, and rejecting those makes the model drop key figures. The
+   * structural 18-digit rule below still catches real ID numbers. */
+  /(身份证|证件号|证件号码|id\s*card|identity\s*(?:card|number))\D{0,12}\d{17}[\dXx]/i,
+  /(银行卡|卡号|信用卡|借记卡|储蓄卡|bank\s*card|card\s*number|credit\s*card)\D{0,12}\d{12,19}/i,
+  /\b\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b/,
+]
+
+function looksSensitive(summary) {
+  return SECRET_PATTERNS.some((pattern) => pattern.test(summary))
+}
+
+/**
+ * Resolve a path through its deepest existing ancestor, so a junction or a
+ * symlink placed inside the workspace cannot redirect the real write target.
+ * A path segment that is a plain file (`ENOTDIR`) is reported as such: walking
+ * further up would end at the drive root and surface a misleading
+ * "outside the workspace" error.
+ */
+async function realTarget(target) {
+  let current = resolve(target)
+  const missing = []
+  for (;;) {
+    try {
+      const real = await fsp.realpath(current)
+      return missing.length > 0 ? join(real, ...missing.reverse()) : real
+    } catch (error) {
+      if (error?.code === 'ENOTDIR') {
+        throw codedError('ENOTDIR', `${current} 的某一段是文件，不是目录；请改名或删掉它再重试`)
+      }
+      if (error?.code !== 'ENOENT') throw error
+      const parent = dirname(current)
+      if (parent === current) return resolve(target)
+      missing.push(basename(current))
+      current = parent
+    }
+  }
+}
+
+/**
+ * Forbids writing outside the workspace; enforced per call on the real
+ * (link-resolved) path, not only on the lexical one.
+ */
+async function assertInside(root, target, label) {
+  const realRoot = await realTarget(root)
+  const real = await realTarget(target)
+  const rel = relative(realRoot, real)
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`${label}必须在工作区内：${target}`)
+  }
+}
+
+/**
+ * Parse one log line, accepting the configured format first and then any
+ * layout written by an earlier version/config (HH:mm or HH:mm:ss with
+ * `: . - _`/space separators).
+ * @returns {null | { hour: number, minute: number, second: number, seconds: number, summary: string }}
+ */
+function parseEntry(settings, line) {
+  const custom = settings.timeFormat.entryRe.exec(line)
+  if (custom?.groups) {
+    const hour = Number(custom.groups.hour)
+    const minute = Number(custom.groups.minute)
+    const second = Number(custom.groups.second ?? 0)
+    if (hour <= 23 && minute <= 59 && second <= 59) {
+      return { hour, minute, second, seconds: hour * 3600 + minute * 60 + second, summary: custom.groups.summary }
+    }
+  }
+  const legacy = LEGACY_ENTRY_RE.exec(line)
+  if (!legacy) return null
+  const hour = Number(legacy[1])
+  const minute = Number(legacy[2])
+  const second = legacy[3] === undefined ? 0 : Number(legacy[3])
+  if (hour > 23 || minute > 59 || second > 59) return null
+  return { hour, minute, second, seconds: hour * 3600 + minute * 60 + second, summary: legacy[4] }
+}
+
+function countEntries(settings, content) {
+  let count = 0
+  for (const line of content.split(/\r?\n/)) {
+    if (parseEntry(settings, line)) count += 1
+  }
+  return count
+}
+
+function displayPath(settings, root, file) {
+  const tail = relative(root, file).replace(/\\/g, '/')
+  return tail.startsWith('..') ? file : tail
+}
+
+/* ------------------------------------------------------------------- state */
+
+/**
+ * Module-level bookkeeping (`locks`, `recent`, `stats`) is keyed by log file,
+ * so a long-lived process that touches many workspaces would grow forever.
+ * Cap every cache and evict the oldest key (Map keeps insertion order, so the
+ * first key is the least recently written).
+ */
+const MAX_STATE_ENTRIES = 512
+
+function setBounded(map, key, value) {
+  if (map.has(key)) map.delete(key) // re-insert so recency order stays honest
+  map.set(key, value)
+  while (map.size > MAX_STATE_ENTRIES) {
+    const oldest = map.keys().next().value
+    map.delete(oldest)
+  }
+}
+
+/** Serialize writes per file so two parallel turns cannot interleave. */
+const locks = new Map()
+function withLock(key, run) {
+  const previous = locks.get(key) ?? Promise.resolve()
+  const next = previous.then(run, run)
+  // Keep the chain alive after a failure, but never swallow the caller's error.
+  const chain = next.catch(() => {})
+  setBounded(locks, key, chain)
+  // Drop the queue entry once it is idle *and* still the newest link, so the
+  // map never keeps one promise per file the process has ever written.
+  chain.then(() => {
+    if (locks.get(key) === chain) locks.delete(key)
+  })
+  return next
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+const LOCK_RETRY_MS = 50
+const LOCK_TIMEOUT_MS = 3000
+const LOCK_STALE_MS = 10_000
+
+/**
+ * Serialize across processes as well: an in-process chain cannot stop a second
+ * DSH window (or a scheduled agent) from interleaving its own append. The lock
+ * is an atomically created `<file>.lock`; a lock older than `LOCK_STALE_MS` is
+ * assumed to be left behind by a crashed writer and is stolen once.
+ */
+async function withFileLock(file, run) {
+  const lockPath = `${file}.lock`
+  const started = Date.now()
+  let handle = null
+  let steals = 0
+  for (;;) {
+    try {
+      handle = await fsp.open(lockPath, 'wx')
+      break
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+      const info = await fsp.stat(lockPath).catch(() => null)
+      if (info && Date.now() - info.mtimeMs > LOCK_STALE_MS && steals < 2) {
+        steals += 1
+        await fsp.unlink(lockPath).catch(() => {})
+        continue
+      }
+      if (Date.now() - started >= LOCK_TIMEOUT_MS) {
+        throw codedError(
+          'ELOCK',
+          `等待日志锁超时（${LOCK_TIMEOUT_MS}ms）：${lockPath}；可能有其它进程正在写同一文件，稍后重试`,
+        )
+      }
+      await sleep(LOCK_RETRY_MS)
+    }
+  }
+  try {
+    return await run()
+  } finally {
+    handle.close().catch(() => {})
+    await fsp.unlink(lockPath).catch(() => {})
+  }
+}
+
+/**
+ * Last successful write per file: skip an identical summary repeated within
+ * the dedupe window (a model calling history_add twice in one turn).
+ */
+const recent = new Map()
+
+/**
+ * Entry count per log file, with the byte size it was computed at. A write only
+ * bumps the count when the file grew by exactly the bytes it appended, so an
+ * external edit falls back to a full re-read instead of a wrong number.
+ */
+const stats = new Map()
+
+/* -------------------------------------------------------------- workspace */
+
+/** An error whose `code` is surfaced verbatim in the tool result. */
+function codedError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+/**
+ * A configured workspace must already exist as a directory: a typo
+ * (`workspace: "wakspace"`) must fail visibly instead of silently creating a
+ * second log tree somewhere else. The tools themselves take no workspace
+ * argument; an empty config follows the session directory.
+ */
+async function assertWorkspaceDir(target) {
+  let info
+  try {
+    info = await fsp.stat(target)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw codedError('EWORKSPACE', `配置的工作区不存在：${target}；请修正 workspace 配置或留空跟随会话`)
+    }
+    throw codedError('EWORKSPACE', `无法访问工作区 ${target}：${error?.message ?? error}`)
+  }
+  if (!info.isDirectory()) throw codedError('EWORKSPACE', `工作区不是目录：${target}`)
+  return target
+}
+
+/**
+ * The workspace comes from the config only: a configured path (absolute, or
+ * relative to the session directory) is validated; an empty config follows the
+ * session directory. Tool arguments named `workspace` are not read at all.
+ */
+async function workspaceRoot(ctx, settings, exec) {
+  const configured = settings.workspace
+  if (!configured) return fallbackRoot(ctx, exec)
+  const target = isAbsolute(configured)
+    ? resolve(configured)
+    : resolve(await fallbackRoot(ctx, exec), configured)
+  return assertWorkspaceDir(target)
+}
+
+async function fallbackRoot(ctx, exec) {
+  const agent = exec?.agent
+  if (agent && ctx.workingDirectory) {
+    try {
+      const root = await ctx.workingDirectory.ensure(agent, exec?.signal)
+      if (typeof root === 'string' && root) return root
+    } catch {
+      /* the session directory may be gone; try the committed value below */
+    }
+    try {
+      const committed = ctx.workingDirectory.get(agent.session)
+      if (typeof committed === 'string' && committed) return committed
+    } catch {
+      /* no projection yet */
+    }
+  }
+  if (process.env.DSH_WORKSPACE) return resolve(process.env.DSH_WORKSPACE)
+  return process.cwd()
+}
+
+function logDir(settings, root) {
+  return isAbsolute(settings.dir) ? settings.dir : join(root, settings.dir)
+}
+
+function logFile(settings, root, date) {
+  return join(logDir(settings, root), `${date}.md`)
+}
+
+/**
+ * What sits at the log directory path: a directory, a plain file, or nothing.
+ * Windows reports `ENOENT` for `file/child` instead of `ENOTDIR`, so a failed
+ * read is not enough to tell "no log dir yet" from "the log dir is a file".
+ */
+async function logDirKind(dir) {
+  try {
+    const info = await fsp.stat(dir)
+    return info.isDirectory() ? 'dir' : 'file'
+  } catch (error) {
+    if (error?.code === 'ENOENT') return 'missing'
+    throw error
+  }
+}
+
+function fileNotDir(dir) {
+  return codedError('ENOTDIR', `${dir} 是文件，不是目录；请把它改名或删掉再重试`)
+}
+
+/**
+ * Recount after an append. With a warm cache this is one `stat` (O(1)) instead
+ * of reading the whole day back; a cold or stale cache re-reads, which is what
+ * the old implementation did on every single write.
+ */
+async function countAfterAppend(settings, file, addedBytes, created) {
+  const info = await fsp.stat(file).catch(() => null)
+  const size = info?.size
+  if (created) {
+    if (size !== undefined) setBounded(stats, file, { size, entries: 1 })
+    return 1
+  }
+  const cached = stats.get(file)
+  if (cached !== undefined && size !== undefined && size - addedBytes === cached.size) {
+    const entries = cached.entries + 1
+    setBounded(stats, file, { size, entries })
+    return entries
+  }
+  const content = await fsp.readFile(file, 'utf8')
+  const entries = countEntries(settings, content)
+  setBounded(stats, file, { size: size ?? Buffer.byteLength(content, 'utf8'), entries })
+  return entries
+}
+
+/* ---------------------------------------------------------------- actions */
+
+async function addHistory(ctx, settings, args, exec) {
+  const root = await workspaceRoot(ctx, settings, exec)
+  const today = nowInZone(settings)
+  const date = checkDate(args.date) ?? today.date
+  const asked = parseClock(args.time)
+  const parts = asked ?? (date === today.date ? today.clock : null)
+  if (parts === null) throw new Error('补记其它日期时请同时给出 time（HH:mm 或 HH:mm:ss）')
+  const clock = settings.timeFormat.render(parts.hour, parts.minute, parts.second)
+  const summary = cleanSummary(args.text)
+  if (settings.guard && looksSensitive(summary)) {
+    throw new Error('疑似包含密码/token/隐私信息，请改写成不含密文的描述（例如「配置登录凭据」）')
+  }
+  const dir = logDir(settings, root)
+  const file = logFile(settings, root, date)
+  await assertInside(root, dir, '日志目录')
+  await assertInside(root, file, '日志文件')
+  if (await logDirKind(dir) === 'file') throw fileNotDir(dir)
+  const line = `[${clock}] ${summary}`
+
+  // Two locks: the in-process chain serializes parallel turns of this app, the
+  // `<file>.lock` serializes other processes writing the same day.
+  return withLock(file, async () => {
+    try {
+      await fsp.mkdir(dir, { recursive: true })
+    } catch (error) {
+      // A segment of `dir` is a file: report it instead of a raw EEXIST/ENOENT.
+      if (['ENOTDIR', 'EEXIST', 'ENOENT'].includes(error?.code)) {
+        throw codedError('ENOTDIR', `${dir} 的某一段是文件，不是目录；请改名或删掉它再重试`)
+      }
+      throw error
+    }
+    return withFileLock(file, async () => {
+      if (settings.dedupeMs > 0) {
+        // Dedupe first: a duplicate must not create a file or a heading on its own.
+        const remembered = recent.get(file)
+        if (
+          remembered !== undefined
+          && remembered.text === summary
+          && Date.now() - remembered.at <= settings.dedupeMs
+        ) {
+          let exists = true
+          try {
+            await fsp.stat(file)
+          } catch {
+            exists = false
+          }
+          if (exists) {
+            return {
+              ok: true,
+              duplicate: true,
+              workspace: root,
+              path: file,
+              relativePath: displayPath(settings, root, file),
+              date,
+              time: clock,
+              line: remembered.line,
+              created: false,
+              entries: remembered.entries ?? stats.get(file)?.entries ?? 0,
+              truncated: false,
+              truncatedBy: { text: false },
+            }
+          }
+          recent.delete(file)
+          stats.delete(file)
+        }
+      }
+      let created = false
+      try {
+        await fsp.readFile(file, 'utf8')
+      } catch (error) {
+        // Only a genuinely missing file may be created: EBUSY/EACCES/EISDIR must
+        // never be mistaken for "no file yet", or the heading write would truncate
+        // an existing day.
+        if (error?.code !== 'ENOENT') throw error
+        try {
+          await fsp.writeFile(file, `# ${date}\n\n`, { encoding: 'utf8', flag: 'wx' })
+          created = true
+        } catch (createError) {
+          if (createError?.code !== 'EEXIST') throw createError
+        }
+      }
+      const appended = `${line}\n`
+      const addedBytes = Buffer.byteLength(appended, 'utf8')
+      await fsp.appendFile(file, appended, 'utf8')
+      const entries = await countAfterAppend(settings, file, addedBytes, created)
+      if (settings.dedupeMs > 0) {
+        setBounded(recent, file, { text: summary, at: Date.now(), line, entries })
+      }
+      // This process just wrote a line: never let the prompt show the view it
+      // cached one assembly ago. Other processes are caught by the signature.
+      blockCache.clear()
+      return {
+        ok: true,
+        duplicate: false,
+        workspace: root,
+        path: file,
+        relativePath: displayPath(settings, root, file),
+        date,
+        time: clock,
+        line,
+        created,
+        entries,
+        truncated: false,
+        truncatedBy: { text: false },
+      }
+    })
+  })
+}
+
+/**
+ * Shape an already-read multi-day view: tail budget, truncation flags, date
+ * headings. Pure — no I/O and no clock — so `history_read` and the automatic
+ * `<historylogs>` section go through *one* formatter and cannot drift apart.
+ * @param {object} settings
+ * @param {{ root: string, dir: string, today: { date: string }, dates: string[],
+ *   days: Array<{ date: string, rows: Array<{ line: string, entry: object }> }>,
+ *   walked: number, total: number, tailBudget: number }} input
+ */
+function shapeRecentView(settings, { root, dir, today, dates, days, walked, total, tailBudget, full = false }) {
+  // `tail` behaves the same here as in a single-day read: at most that many
+  // entries, taken from the newest end, across day boundaries.
+  let shown = days
+  if (total > tailBudget) {
+    const kept = []
+    let budget = tailBudget
+    for (let index = days.length - 1; index >= 0; index -= 1) {
+      if (budget <= 0) break
+      const day = days[index]
+      const rows = day.rows.slice(-budget)
+      budget -= rows.length
+      // Keep the date heading even when the day's entries fell outside the
+      // budget, so `（今天）` never drops out of the view.
+      kept.unshift({ date: day.date, rows })
+    }
+    shown = kept
+  }
+
+  const shownEntries = shown.reduce((sum, day) => sum + day.rows.length, 0)
+  // `dates.length` counts the days that actually have a file (today may have
+  // none), so it is the honest denominator for "x/y 天".
+  const daysAvailable = Math.max(dates.length, walked)
+  const truncatedBy = { rows: shownEntries < total, days: shown.length < daysAvailable }
+
+  const blocks = shown.map((day) => {
+    const label = day.date === today.date ? `${day.date}（今天）` : day.date
+    // A day can lose entries to the tail budget while its heading survives, so
+    // say how many are missing under that heading; the `history_read` note only
+    // covers the grand total.
+    const original = days.find((candidate) => candidate.date === day.date)
+    const hidden = original === undefined ? 0 : original.rows.length - day.rows.length
+    const lines = []
+    if (hidden > 0) lines.push(`...(还有 ${hidden} 条历史)`)
+    if (day.rows.length > 0) lines.push(...day.rows.map((row) => renderRow(settings, row, full)))
+    else if (hidden === 0) lines.push('无')
+    return [`## ${label}`, ...lines].join('\n')
+  })
+  return {
+    ok: true,
+    mode: 'recent',
+    workspace: root,
+    dir,
+    relativeDir: displayPath(settings, root, dir),
+    start: shown[0]?.date ?? today.date,
+    end: today.date,
+    days: shown.map((day) => ({ date: day.date, entries: day.rows.length })),
+    entries: shownEntries,
+    total,
+    tail: tailBudget,
+    // `truncated` stays a boolean (rows || days) for callers written against
+    // the old shape; `truncatedBy` says which of the two actually happened.
+    truncated: truncatedBy.rows || truncatedBy.days,
+    truncatedBy,
+    daysShown: shown.length,
+    daysAvailable,
+    content: blocks.join('\n'),
+  }
+}
+
+/**
+ * Default view: group the newest days by date (oldest day first) until at
+ * least `recentEntries` entries are shown, or history runs out. Days in
+ * between stay visible even when empty; an empty day renders as `无`.
+ */
+async function recentHistory(ctx, settings, args, exec) {
+  const root = await workspaceRoot(ctx, settings, exec)
+  const today = nowInZone(settings)
+  const dir = logDir(settings, root)
+  await assertInside(root, dir, '日志目录')
+
+  let names = []
+  try {
+    names = await fsp.readdir(dir)
+  } catch (error) {
+    if (error?.code === 'ENOTDIR') {
+      throw codedError('ENOTDIR', `${dir} 是文件，不是目录；请把它改名或删掉再重试`)
+    }
+    if (error?.code !== 'ENOENT') throw error
+    /* no log directory yet: today is shown empty */
+  }
+  const dates = names
+    .filter((entry) => FILE_RE.test(entry))
+    .map((entry) => FILE_RE.exec(entry)[1])
+    .sort()
+  const earliest = dates.length > 0 ? dates[0] : null
+
+  const days = []
+  let total = 0
+  let walked = 0
+  let cursor = today.date
+  for (let index = 0; index < settings.recentDays; index += 1) {
+    const file = logFile(settings, root, cursor)
+    const rows = []
+    try {
+      const content = await fsp.readFile(file, 'utf8')
+      for (const line of content.split(/\r?\n/)) {
+        const entry = parseEntry(settings, line)
+        if (entry) rows.push({ line, entry })
+      }
+      setBounded(stats, file, { size: Buffer.byteLength(content, 'utf8'), entries: rows.length })
+    } catch {
+      /* a day without a file */
+    }
+    days.push({ date: cursor, rows })
+    walked += 1
+    total += rows.length
+    if (total >= settings.recentEntries) break
+    if (earliest === null || cursor <= earliest) break
+    cursor = shiftDate(cursor, -1)
+  }
+
+  days.reverse() // oldest -> newest
+  // `tail` behaves the same here as in a single-day read: at most that many
+  // entries, taken from the newest end, across day boundaries.
+  const askedTail = Number(args.tail)
+  const tailBudget = Number.isFinite(askedTail)
+    ? Math.min(1000, Math.max(1, Math.trunc(askedTail)))
+    : settings.readEntries
+  return shapeRecentView(settings, {
+    root,
+    dir,
+    today,
+    dates,
+    days,
+    walked,
+    total,
+    tailBudget,
+    full: args.full === true,
+  })
+}
+
+async function readHistory(ctx, settings, args, exec) {
+  const root = await workspaceRoot(ctx, settings, exec)
+  const today = nowInZone(settings)
+  const askedDate = checkDate(args.date)
+  const from = parseClock(args.from)
+  const to = parseClock(args.to)
+  if (askedDate === null && from === null && to === null) {
+    return recentHistory(ctx, settings, args, exec)
+  }
+  const date = askedDate ?? today.date
+  const tail = clampInt(args.tail, 1, 1000, settings.readEntries)
+  if (from !== null && to !== null && from.start > to.start) {
+    throw new Error(`时间范围起点不能晚于终点：${from.text} → ${to.text}；跨午夜请分两次读，或省略一端`)
+  }
+  const ranged = from !== null || to !== null
+  const fromText = from?.text ?? null
+  const toText = to?.text ?? null
+  const dir = logDir(settings, root)
+  const file = logFile(settings, root, date)
+  await assertInside(root, dir, '日志目录')
+  await assertInside(root, file, '日志文件')
+
+  if (await logDirKind(dir) === 'file') throw fileNotDir(dir)
+  let content = null
+  try {
+    content = await fsp.readFile(file, 'utf8')
+  } catch (error) {
+    // A day that is not there yet is normal; anything else (a date that is a
+    // directory, a permission problem) must not be reported as "还没有记录".
+    if (error?.code !== 'ENOENT') {
+      throw codedError(
+        error?.code ?? 'EIO',
+        `读取 ${displayPath(settings, root, file)} 失败：${error?.message ?? error}`,
+      )
+    }
+    return {
+      ok: true,
+      workspace: root,
+      path: file,
+      relativePath: displayPath(settings, root, file),
+      date,
+      exists: false,
+      entries: 0,
+      matched: 0,
+      returned: 0,
+      truncated: false,
+      truncatedBy: { rows: false, days: false },
+      from: fromText,
+      to: toText,
+      content: '',
+    }
+  }
+  const rows = []
+  for (const line of content.split(/\r?\n/)) {
+    const entry = parseEntry(settings, line)
+    if (entry) rows.push({ line, entry })
+  }
+  const matchedRows = ranged
+    ? rows.filter(({ entry }) => (
+      (from === null || entry.seconds >= from.start) &&
+      (to === null || entry.seconds <= to.end)
+    ))
+    : rows
+  const picked = matchedRows.slice(-tail)
+  const rowsCut = picked.length < matchedRows.length
+  return {
+    ok: true,
+    workspace: root,
+    path: file,
+    relativePath: displayPath(settings, root, file),
+    date,
+    exists: true,
+    entries: rows.length,
+    matched: matchedRows.length,
+    returned: picked.length,
+    // A single-day read can only lose rows to `tail`, never days.
+    truncated: rowsCut,
+    truncatedBy: { rows: rowsCut, days: false },
+    from: fromText,
+    to: toText,
+    content: picked.map((row) => renderRow(settings, row, args.full === true)).join('\n'),
+  }
+}
+
+async function listHistory(ctx, settings, args, exec) {
+  const root = await workspaceRoot(ctx, settings, exec)
+  const dir = logDir(settings, root)
+  await assertInside(root, dir, '日志目录')
+  const limit = clampInt(args.limit, 1, 500, settings.listLimit)
+  let names
+  try {
+    names = await fsp.readdir(dir, { withFileTypes: true })
+  } catch (error) {
+    if (error?.code === 'ENOTDIR') {
+      throw codedError('ENOTDIR', `${dir} 是文件，不是目录；请把它改名或删掉再重试`)
+    }
+    if (error?.code !== 'ENOENT') throw error
+    return {
+      ok: true,
+      workspace: root,
+      dir,
+      relativeDir: displayPath(settings, root, dir),
+      dirExists: false,
+      total: 0,
+      files: [],
+    }
+  }
+  const dates = names
+    .filter((entry) => entry.isFile() && FILE_RE.test(entry.name))
+    .map((entry) => FILE_RE.exec(entry.name)[1])
+    .sort((left, right) => right.localeCompare(left))
+
+  const files = []
+  for (const date of dates.slice(0, limit)) {
+    const file = join(dir, `${date}.md`)
+    try {
+      const [content, info] = await Promise.all([fsp.readFile(file, 'utf8'), fsp.stat(file)])
+      const entries = countEntries(settings, content)
+      // Listing already paid for a full read + stat: warm the count cache so the
+      // next append can bump the number instead of re-reading the day.
+      setBounded(stats, file, { size: info.size, entries })
+      files.push({
+        date,
+        path: file,
+        relativePath: displayPath(settings, root, file),
+        entries,
+        bytes: info.size,
+        modified: info.mtime.toISOString(),
+      })
+    } catch {
+      /* a file vanished while listing; skip it */
+    }
+  }
+  return {
+    ok: true,
+    workspace: root,
+    dir,
+    relativeDir: displayPath(settings, root, dir),
+    dirExists: true,
+    total: dates.length,
+    files,
+  }
+}
+
+/**
+ * `limit` is an explicit user intent, unlike the config values `history_read`
+ * silently clamps: out-of-range input is reported so the caller can retry with
+ * a number that will actually be honoured.
+ */
+function searchLimitArg(value, fallback) {
+  if (value === undefined || value === null) return fallback
+  const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
+  if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
+    throw codedError('EINVAL', `limit 应为 1–200 的整数（收到 ${describeConfigValue(value)}）`)
+  }
+  return parsed
+}
+
+/**
+ * Search the *body* of the logged entries by content (substring or regex).
+ * `history_read` answers "what happened that day"; this answers "where did we
+ * write about X". Only lines `parseEntry` recognizes take part: the `# date`
+ * heading and hand-written prose are not search results.
+ *
+ * The scan walks at most `searchDays` calendar days (anchored at `to`, or at
+ * today when it is absent — an explicit `from` asks for older history and
+ * replaces that window) and stops once `searchMaxLines` file lines have been
+ * read. Both limits are reported through `truncated.scan` instead of being
+ * silently applied, because `totalHits` is only the count inside the scan.
+ */
+async function searchHistory(ctx, settings, args, exec) {
+  const root = await workspaceRoot(ctx, settings, exec)
+  const query = typeof args.query === 'string' ? args.query.trim() : ''
+  if (!query) {
+    throw codedError('EINVAL', 'query 不能为空：请给出要检索的关键词（1–200 字）')
+  }
+  const queryLength = Array.from(query).length
+  if (queryLength > 200) {
+    throw codedError('EINVAL', `query 过长（${queryLength} 字），最多 200 字`)
+  }
+  const regex = args.regex === true
+  const ignoreCase = args.ignoreCase !== false
+  const dateArg = (value, label) => {
+    try {
+      return checkDate(value)
+    } catch (error) {
+      throw codedError('EINVAL', `${label} 无效：${error?.message ?? error}`)
+    }
+  }
+  const from = dateArg(args.from, 'from')
+  const to = dateArg(args.to, 'to')
+  if (from !== null && to !== null && from > to) {
+    throw codedError('EINVAL', `日期范围起点不能晚于终点：${from} → ${to}`)
+  }
+  const limit = searchLimitArg(args.limit, settings.searchLimit)
+  // `newest` (default) scans from the newest day down; `oldest` reverses both
+  // the scan and the rendered groups.
+  const oldest = args.sort === 'oldest'
+  const full = args.full === true
+
+  let match
+  if (regex) {
+    let pattern
+    try {
+      pattern = new RegExp(query, ignoreCase ? 'i' : '')
+    } catch (error) {
+      // The raw engine message is the only thing that says *why* it is invalid.
+      throw codedError('EINVAL', `正则表达式无效（${query}）：${error?.message ?? error}`)
+    }
+    match = (text) => pattern.test(text)
+  } else if (ignoreCase) {
+    const needle = query.toLowerCase()
+    match = (text) => text.toLowerCase().includes(needle)
+  } else {
+    match = (text) => text.includes(query)
+  }
+
+  const today = nowInZone(settings).date
+  const dir = logDir(settings, root)
+  await assertInside(root, dir, '日志目录')
+
+  let names = []
+  try {
+    names = await fsp.readdir(dir, { withFileTypes: true })
+  } catch (error) {
+    if (error?.code === 'ENOTDIR') {
+      throw codedError('ENOTDIR', `${dir} 是文件，不是目录；请把它改名或删掉再重试`)
+    }
+    if (error?.code !== 'ENOENT') throw error
+    /* no log directory yet: an empty result, not an error */
+  }
+  const allDates = names
+    .filter((entry) => entry.isFile() && FILE_RE.test(entry.name))
+    .map((entry) => FILE_RE.exec(entry.name)[1])
+    .sort()
+
+  // Default window: the newest `searchDays` calendar days, ending at `to` when
+  // the caller narrowed the upper bound. An explicit `from` is the caller saying
+  // "go further back" — exactly what the truncation hint recommends — so it
+  // replaces the window instead of being clipped by it.
+  const anchor = to ?? today
+  const cutoff = from ?? shiftDate(anchor, -(settings.searchDays - 1))
+  const wanted = allDates.filter((date) => date >= cutoff && (to === null || date <= to))
+  const daysCut = from === null && allDates.some((date) => date < cutoff && (to === null || date <= to))
+
+  /* Today may have no file; `daysScanned` counts files that actually existed. */
+  const scanDates = oldest ? wanted : [...wanted].reverse()
+  const hits = []
+  let daysScanned = 0
+  let entriesScanned = 0
+  let linesRead = 0
+  let scan = daysCut ? 'days' : null
+  for (const date of scanDates) {
+    const file = logFile(settings, root, date)
+    await assertInside(root, file, '日志文件')
+    let content
+    try {
+      content = await fsp.readFile(file, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue // the day vanished while searching
+      throw codedError(
+        error?.code ?? 'EIO',
+        `读取 ${displayPath(settings, root, file)} 失败：${error?.message ?? error}`,
+      )
+    }
+    const lines = content.split(/\r?\n/)
+    daysScanned += 1
+    linesRead += lines.length
+    for (let index = 0; index < lines.length; index += 1) {
+      const entry = parseEntry(settings, lines[index])
+      if (!entry) continue
+      entriesScanned += 1
+      if (!match(entry.summary)) continue
+      hits.push({
+        date,
+        // 1-based line number inside the day file, so a hit can be located.
+        line: index + 1,
+        hour: entry.hour,
+        minute: entry.minute,
+        second: entry.second,
+        seconds: entry.seconds,
+        summary: entry.summary,
+        text: lines[index],
+      })
+    }
+    // `>` rather than `>=`: the file being read already counts as scanned.
+    if (linesRead > settings.searchMaxLines) {
+      scan = 'lines'
+      break
+    }
+  }
+
+  // One order drives both the slice and the rendering: newest-first keeps the
+  // newest `limit` hits, oldest-first keeps the oldest ones.
+  const direction = oldest ? 1 : -1
+  hits.sort((left, right) => {
+    if (left.date !== right.date) {
+      return (left.date < right.date ? -1 : 1) * direction
+    }
+    return (left.seconds - right.seconds) * direction
+  })
+
+  const totalHits = hits.length
+  const returned = hits.slice(0, limit)
+  const daysMatched = new Set(hits.map((hit) => hit.date)).size
+
+  const groups = []
+  for (const hit of returned) {
+    let group = groups[groups.length - 1]
+    if (group === undefined || group.date !== hit.date) {
+      group = { date: hit.date, rows: [] }
+      groups.push(group)
+    }
+    group.rows.push(renderRow(settings, { line: hit.text, entry: { summary: hit.summary } }, full))
+  }
+  const content = groups
+    .map((group) => [`## ${group.date}`, ...group.rows].join('\n'))
+    .join('\n')
+
+  return {
+    ok: true,
+    query,
+    mode: regex ? 'regex' : 'keyword',
+    sort: oldest ? 'oldest' : 'newest',
+    regex,
+    ignoreCase,
+    workspace: root,
+    dir,
+    relativeDir: displayPath(settings, root, dir),
+    from,
+    to,
+    daysScanned,
+    daysMatched,
+    entriesScanned,
+    hits: returned.map(({ date, line, hour, minute, second, summary }) => ({
+      date, line, hour, minute, second, summary,
+    })),
+    totalHits,
+    returned: returned.length,
+    truncated: { rows: returned.length < totalHits, scan },
+    content,
+  }
+}
+
+async function statusHistory(ctx, settings, args, exec) {
+  const root = await workspaceRoot(ctx, settings, exec)
+  const today = nowInZone(settings)
+  const dir = logDir(settings, root)
+  const file = logFile(settings, root, today.date)
+  await assertInside(root, dir, '日志目录')
+  await assertInside(root, file, '日志文件')
+  const kind = await logDirKind(dir)
+  if (kind === 'file') throw fileNotDir(dir)
+  let dirExists = kind === 'dir'
+  let exists = false
+  let entries = 0
+  try {
+    const content = await fsp.readFile(file, 'utf8')
+    exists = true
+    entries = countEntries(settings, content)
+  } catch {
+    exists = false
+  }
+  return {
+    ok: true,
+    workspace: root,
+    dir,
+    relativeDir: displayPath(settings, root, dir),
+    dirExists,
+    timezone: settings.timezone,
+    date: today.date,
+    time: today.time,
+    path: file,
+    relativePath: displayPath(settings, root, file),
+    exists,
+    entries,
+  }
+}
+
+/* ------------------------------------------------------------ delegation */
+
+/**
+ * How deep an agent sits in the delegation tree. The host's own
+ * `delegationDepthOf` takes `max(session.header.delegationDepth,
+ * agent.options.subagentDepth)` — background and scheduled agents carry no
+ * session header, so the second half is not redundant — hence the same max here.
+ * An unreadable value counts as "subagent": failing closed keeps internal turns
+ * out of the log. The `agent/pre-step` payload carries a full agent, so both
+ * halves apply; `historys` injection is skipped for subagents for the same
+ * reason (a child session gets no `<historylogs>` block).
+ */
+function subagentDepth(agent) {
+  if (agent === null || agent === undefined) return 0
+  const read = (get) => {
+    try {
+      const value = Number(get())
+      return Number.isFinite(value) && value > 0 ? value : 0
+    } catch {
+      return null
+    }
+  }
+  const header = read(() => agent.session?.header?.delegationDepth ?? 0)
+  const options = read(() => agent.options?.subagentDepth ?? 0)
+  if (header === null || options === null) return Number.POSITIVE_INFINITY
+  return Math.max(header, options)
+}
+
+/**
+ * Whether this call must be refused: a subagent while `allowSubagents` is off.
+ * The toggle defaults to off, so only a strict `true` lets subagents through.
+ * An unreadable depth is `Infinity` (see `subagentDepth`), hence refused too —
+ * fail closed. A missing `exec.agent` reads as depth 0 and is allowed: real
+ * hosts always pass an agent, and the existing tests call the tools bare.
+ * @param {object|null|undefined} agent `exec.agent` of the tool call
+ * @param {object} settings normalized config (`readConfig`)
+ * @returns {boolean} true when the call must return `ESUBAGENT`
+ */
+function subagentBlocked(agent, settings) {
+  if (settings.allowSubagents === true) return false
+  return subagentDepth(agent) > 0
+}
+
+/**
+ * The refusal handed back by every guarded tool. Same shape as `toFailure`'s
+ * result (`{ ok: false, code, error: { message } }`), so each tool's own
+ * `paint*` renders it as `history_add 失败（ESUBAGENT）：…` and the model reads
+ * both the reason and the instruction to stop calling. Never thrown: the tool
+ * stays visible and callable, it just says no.
+ * @param {string} toolName the tool that was called, e.g. `history_add`
+ */
+function subagentDenied(toolName) {
+  return {
+    ok: false,
+    code: 'ESUBAGENT',
+    error: {
+      message: '本部署已禁用子代理使用 history-log（allowSubagents: false）：'
+        + `流水只由主代理记录，请勿再调用 ${toolName} 等 history_* 工具。`,
+    },
+  }
+}
+
+/* ---------------------------------------------------- automatic `<historylogs>` */
+
+/**
+ * The block is built from synchronous filesystem reads (`readFileSync`,
+ * `readdirSync`) and cached here: `agent/pre-step` must finish the session
+ * append before the host builds the request, and a synchronous build keeps the
+ * listener allocation-light and free of extra awaits.
+ *
+ * Cache correctness: the key names the workspace, the log dir, today, the
+ * visible window and the cap; the value carries a *signature* of the window —
+ * readdir listing plus `size:mtimeMs` of every candidate day file. A signature
+ * mismatch re-reads the days; `history_add` additionally clears the cache, so
+ * this process never shows its own stale write. A different process writing the
+ * same second-sized line is the only theoretical miss (mtime resolution); the
+ * next pre-step past that millisecond sees it. No TTL is involved: unchanged
+ * files are never re-read, changed files are read immediately.
+ */
+const blockCache = new Map()
+const warnedOnce = new Set()
+
+/**
+ * Diagnostics for `test/probe-*.mjs` and for the log line: what the last
+ * injection pass did. `reason` is one of
+ *
+ *   - the message-decision path (0.6.2): `injected` (a block rode
+ *     `decision.messages` into this step) | `retired-only` (nothing to inject,
+ *     old blocks are being retired) | `empty` | `disabled`;
+ *   - shared: `same-turn` | `subagent` | `unavailable` | `error`;
+ *   - the legacy session-append path (0.6.1 fallback): `appended` |
+ *     `unchanged` | `kept` | `no-system-head`.
+ *
+ * `injected`/`seq` hold the sequence numbers relevant to that pass (legacy
+ * appends); `at` is the wall clock of the pass.
+ */
+const lastSync = { at: 0, reason: 'never', length: 0, injected: null, seq: null }
+
+/**
+ * Turn-level dedupe state, keyed by the live Session **object** (WeakMap):
+ * object identity is the session identity, so a rebuilt Session that happens to
+ * reuse an id gets fresh state, and a dropped session is collectable without any
+ * `session/disposed` bookkeeping or a bounded-eviction sweep. Module scope on
+ * purpose — a config edit disposes and re-applies the plugin, and the new
+ * instance must still know that the current user turn was already served (or
+ * that the switch flipped mid-turn).
+ */
+const injectionTurnState = new WeakMap()
+
+/**
+ * Diagnostics only: how many live sessions currently hold turn state. The
+ * FinalizationRegistry callback prunes the count once a session is collected,
+ * which makes `__stateSizes().turnState` an observable reclaimability signal for
+ * the probes (`WeakMap` itself intentionally exposes no size).
+ */
+let injectionTurnStateLive = 0
+const injectionTurnStateRegistry = typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry(() => {
+    injectionTurnStateLive = Math.max(0, injectionTurnStateLive - 1)
+  })
+  : null
+
+/**
+ * How the host accepts our injection — decided by behaviour, never by a version
+ * string:
+ *
+ *   - `unknown` until the first pass proves one way or the other;
+ *   - `messages` — the host honours `PreStepDecision.messages` and writes them
+ *     as `user/message` (`surfaceOp: 'append'`) right after `step/start`;
+ *   - `legacy` — it does not (no `messages` on the payload/decision, or the
+ *     message never reaches the log). The 0.6.1 path then takes over:
+ *     `session.append` + `surfaceOp: replace`, `hasSystemHead` guard included.
+ *
+ * Module scope for the same reason as `injectionTurnState`: a re-applied
+ * instance (config edit) must agree about the host it runs on.
+ */
+let messageDecisionMode = 'unknown'
+
+/**
+ * Retirement plan of the current turn, keyed by the live Session object.
+ *
+ * `agent/pre-step` only *prepares* it (the step is not open yet, so a
+ * `developer/message` written there would be rejected at replay); the
+ * `session/event` listener commits it one microtask after the matching
+ * `step/start`. Shape:
+ *
+ *   `{ turn, step, signal, stale: number[], retireQueued, admitted, injectedId }`
+ */
+const pendingBySession = new WeakMap()
+
+/**
+ * Open turn/step per Session, maintained incrementally from `session/event`
+ * (§7.5 of FINDINGS-timing). The host requires step-scoped events to match an
+ * open `(turn, step)` exactly, so retirement reads it instead of guessing.
+ */
+const openBySession = new WeakMap()
+
+/** Diagnostics: the last retirement batch (block count + the seqs it shadowed). */
+const lastRetire = { at: 0, count: 0, seqs: [] }
+
+/** Diagnostics: seq the host wrote our injected message at (`null` until seen). */
+let lastAdmittedSeq = null
+
+function noteSync(reason, length, extra = {}) {
+  lastSync.at = Date.now()
+  lastSync.reason = reason
+  lastSync.length = length
+  lastSync.injected = extra.injected ?? null
+  lastSync.seq = extra.seq ?? null
+}
+
+/** Warn once per distinct problem: a broken workspace must not log per step. */
+function warnOnce(warn, key, message) {
+  if (typeof warn !== 'function') return
+  if (warnedOnce.has(key)) return
+  if (warnedOnce.size >= 64) warnedOnce.clear()
+  warnedOnce.add(key)
+  warn(message)
+}
+
+function insideRoot(root, target) {
+  const rel = relative(resolve(root), resolve(target))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/** Symlink/junction-safe containment; a missing target has nothing to leak. */
+function realInside(root, target) {
+  let realRoot
+  try {
+    realRoot = realpathSync(root)
+  } catch {
+    return false
+  }
+  let realTarget
+  try {
+    realTarget = realpathSync(target)
+  } catch (error) {
+    return error?.code === 'ENOENT'
+  }
+  return insideRoot(realRoot, realTarget)
+}
+
+/**
+ * Synchronous workspace root. `ctx.workingDirectory.get(session)` reads the
+ * committed projection (no await), which is what the host offers at this point;
+ * an explicitly configured `workspace` is validated here so a missing directory
+ * (the `EWORKSPACE` case) simply skips the section.
+ */
+function committedRoot(ctx, agent) {
+  try {
+    const root = ctx?.workingDirectory?.get?.(agent?.session)
+    if (typeof root === 'string' && root) return resolve(root)
+  } catch {
+    /* the projection is not committed yet */
+  }
+  if (process.env.DSH_WORKSPACE) return resolve(process.env.DSH_WORKSPACE)
+  return process.cwd()
+}
+
+function syncWorkspaceRoot(ctx, settings, agent, warn) {
+  const base = typeof settings.workspace === 'string' ? settings.workspace.trim() : ''
+  if (!base) return committedRoot(ctx, agent)
+  const target = isAbsolute(base) ? resolve(base) : resolve(committedRoot(ctx, agent), base)
+  try {
+    if (statSync(target).isDirectory()) return target
+    warnOnce(warn, `workspace-file:${target}`, `history-log: 工作区不是目录（${target}），已跳过历史注入`)
+  } catch (error) {
+    warnOnce(
+      warn,
+      `workspace-missing:${target}`,
+      `history-log: 工作区不可用（${target}：${error?.code ?? error?.message ?? error}），已跳过历史注入`,
+    )
+  }
+  return null
+}
+
+/**
+ * The two sequences that could close our wrapper or open a comment. Everything
+ * else is left verbatim so the body stays byte-identical to `history_read`.
+ */
+function sanitizeHistoryBody(body) {
+  return String(body)
+    .replace(/<\/historylogs>/gi, '&lt;/historylogs&gt;')
+    .replace(/<historylogs>/gi, '&lt;historylogs&gt;')
+    .replace(/<!--/g, '&lt;!--')
+}
+
+/** One day's rows, or `null` when that day has no file (normal, not an error). */
+function readDayRowsSync(settings, file) {
+  let content
+  try {
+    content = readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+  const rows = []
+  for (const line of content.split(/\r?\n/)) {
+    const entry = parseEntry(settings, line)
+    if (entry) rows.push({ line, entry })
+  }
+  return rows
+}
+
+function wrapHistoryBlock(body, cap, view) {
+  // Nothing logged anywhere in the window: no empty `<historylogs></historylogs>`.
+  if (!view || view.entries === 0 || !body) return ''
+  const text = `${HISTORYS_OPEN}\n${sanitizeHistoryBody(body)}\n${HISTORYS_CLOSE}`
+  const chars = Array.from(text)
+  if (chars.length <= cap) return text
+  const tail = `\n…（历史正文超过 ${cap} 字符，已截断；完整内容用 history_read 查看）\n${HISTORYS_CLOSE}`
+  const tailChars = Array.from(tail)
+  const head = chars.slice(0, Math.max(0, cap - tailChars.length)).join('')
+  return `${head}${tail}`
+}
+
+/**
+ * Build the section payload for one assembly. Mirrors `recentHistory`'s walk
+ * (same stop conditions, same `shapeRecentView` + `paintRead`), so with
+ * `historys.entries`/`days` equal to `readEntries`/`recentEntries` the body is
+ * byte-identical to `history_read`'s rendered multi-day view.
+ */
+function historyBlockSync(ctx, settings, agent, warn) {
+  const root = syncWorkspaceRoot(ctx, settings, agent, warn)
+  if (!root) return ''
+  const today = nowInZone(settings)
+  const dir = logDir(settings, root)
+  if (!insideRoot(root, dir)) {
+    warnOnce(warn, 'dir-outside', `history-log: 日志目录在会话工作区之外（${dir}），已跳过历史注入`)
+    return ''
+  }
+
+  let names
+  try {
+    names = readdirSync(dir)
+  } catch (error) {
+    if (error?.code === 'ENOENT') names = []
+    else if (error?.code === 'ENOTDIR') {
+      warnOnce(warn, 'dir-file', `history-log: ${dir} 是文件，不是目录，已跳过历史注入`)
+      return ''
+    } else {
+      throw error
+    }
+  }
+  if (names.length > 0 && !realInside(root, dir)) {
+    warnOnce(warn, 'dir-link', `history-log: 日志目录经由链接指向工作区之外（${dir}），已跳过历史注入`)
+    return ''
+  }
+
+  const dates = names
+    .filter((entry) => FILE_RE.test(entry))
+    .map((entry) => FILE_RE.exec(entry)[1])
+    .sort()
+
+  const key = [
+    root,
+    dir,
+    today.date,
+    settings.historylogsEntries,
+    settings.historylogsDays,
+    settings.historylogsMaxChars,
+    settings.timeFormat.text,
+  ].join('|')
+  const window = Array.from({ length: settings.historylogsDays }, (_, index) => shiftDate(today.date, -index))
+  const signature = [
+    dates.join(','),
+    ...window.map((date) => {
+      try {
+        const info = statSync(logFile(settings, root, date))
+        return `${date}:${info.size}:${info.mtimeMs}`
+      } catch {
+        return `${date}:-`
+      }
+    }),
+  ].join('|')
+  const cached = blockCache.get(key)
+  if (cached !== undefined && cached.signature === signature) return cached.text
+
+  const earliest = dates.length > 0 ? dates[0] : null
+  const days = []
+  let total = 0
+  let walked = 0
+  let cursor = today.date
+  for (let index = 0; index < settings.historylogsDays; index += 1) {
+    const rows = readDayRowsSync(settings, logFile(settings, root, cursor)) ?? []
+    days.push({ date: cursor, rows })
+    walked += 1
+    total += rows.length
+    if (total >= settings.historylogsEntries) break
+    if (earliest === null || cursor <= earliest) break
+    cursor = shiftDate(cursor, -1)
+  }
+  days.reverse() // oldest -> newest
+
+  const view = shapeRecentView(settings, {
+    root,
+    dir,
+    today,
+    dates,
+    days,
+    walked,
+    total,
+    tailBudget: settings.historylogsEntries,
+  })
+  const text = wrapHistoryBlock(paintRead(view)[0]?.text ?? '', settings.historylogsMaxChars, view)
+  setBounded(blockCache, key, { signature, text })
+  return text
+}
+
+/* ------------------------------------- session injection (`agent/pre-step`) */
+
+/**
+ * Plain text of one history-log injection event, or `null` when the event is
+ * not one. Only `user/message` events whose source is ours and whose form is
+ * `recall` count, so a surface node written by anything else (including the
+ * old, now removed replacement form) never looks like a live block.
+ * @param {object|undefined} event `session.eventAt(seq)`
+ * @returns {string|null}
+ */
+function injectionText(event) {
+  if (event?.type !== 'user/message') return null
+  const data = event.data
+  const source = data?.source
+  if (source === null || typeof source !== 'object') return null
+  if (source.kind !== name || source.form !== HISTORYLOG_FORM) return null
+  const parts = data.content
+  if (typeof parts === 'string') return parts
+  if (!Array.isArray(parts)) return null
+  let text = ''
+  for (const part of parts) {
+    if (part?.type !== 'text' || typeof part.text !== 'string') return null
+    text += part.text
+  }
+  return text
+}
+
+/**
+ * The injections the model can currently see, oldest first.
+ *
+ * Reads `session.surface.nodes` (mnemon does the same) instead of the event
+ * list: the log is append-only, so blocks replaced earlier stay in it forever,
+ * while the surface is the exact ordered view a request is derived from.
+ * @returns {{ seq: number, text: string }[]}
+ */
+function liveInjections(session) {
+  const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : []
+  const live = []
+  for (const seq of nodes) {
+    let event
+    try {
+      event = session.eventAt(seq)
+    } catch {
+      event = undefined
+    }
+    const text = injectionText(event)
+    if (text !== null) live.push({ seq, text })
+  }
+  return live
+}
+
+/**
+ * F4 (REVIEW-02 §3): residual protected-head guard for the message-decision path.
+ *
+ * The host writes `system/message` between `step/start` and the messages it
+ * admits, so an injection cannot normally precede it. The one remaining way to
+ * break that order is a step that commits no system message at all (a future
+ * or `in-history` host variant): our message would then become surface node 0
+ * and the system prompt written later would be rejected at replay
+ * (`system/message requires a protected first surface head`). So inject only
+ * when the surface is still empty (a fresh session — the host is about to write
+ * the head) or when its **first** node already is the system prompt. Skipping
+ * the injection still retires the old blocks: retirement is legal either way.
+ *
+ * Unlike `hasSystemHead` this looks at node 0 only, which is exactly what the
+ * host's rule constrains.
+ * @returns {boolean}
+ */
+function surfaceHeadOk(session) {
+  const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : []
+  if (nodes.length === 0) return true
+  let first
+  try {
+    first = session.eventAt(nodes[0])
+  } catch {
+    first = undefined
+  }
+  return first?.type === 'system/message'
+}
+
+/**
+ * Whether the surface already carries the host's protected system head.
+ *
+ * **Legacy path only** (0.6.2): the message-decision path does not need it,
+ * because the host writes `system/message` between `step/start` and the
+ * messages it admits (FINDINGS-timing §2.2, 302/302 sessions start their
+ * surface with that node). Kept for `syncBlock`, where a `session.append` from
+ * `agent/pre-step` can still land in front of the head and make the log
+ * unloadable.
+ *
+ * The host accepts a `system/message` only as the **first** surface node: while
+ * the surface is non-empty and no protected head exists it throws
+ * `system/message requires a protected first surface head` and the session is
+ * rejected at replay. A `user/message` appended before the system prompt is
+ * therefore enough to make a session unloadable, and `agent/pre-step` can run
+ * before the host has appended that prompt. So an injection waits for the head:
+ * the first turn of a fresh session has no history worth showing yet, and the
+ * block follows on the next turn.
+ * @returns {boolean}
+ */
+function hasSystemHead(session) {
+  const nodes = Array.isArray(session.surface?.nodes) ? session.surface.nodes : []
+  for (const seq of nodes) {
+    let event
+    try {
+      event = session.eventAt(seq)
+    } catch {
+      event = undefined
+    }
+    if (event?.type === 'system/message') return true
+  }
+  return false
+}
+
+/* -------------------- message-decision injection (0.6.2, mnemon-style) */
+
+/**
+ * The open turn/step this process has seen for a session.
+ *
+ * `session/event` maintains `openBySession` incrementally; the backward scan
+ * is only a fallback for a session whose `turn/start` predates this plugin
+ * instance (a re-applied config, a resumed session).
+ * @returns {{ turn: number|null, step: number|null }|undefined} `undefined`
+ *   when no turn is open (the host requires step events inside one).
+ */
+function openPositionOf(session) {
+  const tracked = openBySession.get(session)
+  if (tracked !== undefined) return tracked
+  let tail = -1
+  try {
+    tail = Number(session?.seq) - 1
+  } catch {
+    return undefined
+  }
+  for (let seq = tail; seq >= 0; seq -= 1) {
+    let event
+    try {
+      event = session.eventAt(seq)
+    } catch {
+      event = undefined
+    }
+    if (event === null || typeof event !== 'object') continue
+    if (event.type === 'turn/end') return undefined
+    if (event.type === 'turn/start') return { turn: event.data?.turn ?? null, step: null }
+    if (event.type === 'step/start') return { turn: event.data?.turn ?? null, step: event.data?.step ?? null }
+    if (event.type === 'step/end') return { turn: event.data?.turn ?? null, step: null }
+  }
+  return undefined
+}
+
+function noteRetire(count, seqs) {
+  lastRetire.at = Date.now()
+  lastRetire.count = count
+  lastRetire.seqs = seqs
+}
+
+/**
+ * Retire every block `pending.stale` names, inside the step that just opened.
+ *
+ * Runs from a `queueMicrotask` queued by `onSessionEvent`, never synchronously:
+ * `Session.commit` keeps `entry.appending = true` while `session/event`
+ * listeners run, and a second append there throws
+ * `session append cannot reenter while another append is being published`.
+ * One microtask later the step is open (the host has not built its request
+ * yet), which is exactly what `developer/message` requires.
+ *
+ * An empty-content `developer/message` is a public representation that derives
+ * no model message (surface.ts: "empty content ... produces none"), so the old
+ * block leaves the surface without polluting the prompt. A failure is logged
+ * and retried on the next turn — the request is never cancelled (mnemon's
+ * `agent.cancel` is deliberately not copied).
+ */
+function retireBlocks(session, pending, warn) {
+  try {
+    if (pending.signal?.aborted === true) {
+      warnOnce(warn, 'retire-aborted', 'history-log: 本轮在退休旧块前被取消，旧 <historylogs> 保留到下一轮')
+      return
+    }
+    const open = openPositionOf(session)
+    if (open === undefined || open.turn !== pending.turn || open.step !== pending.step) {
+      warnOnce(
+        warn,
+        `retire-closed:${pending.turn}:${pending.step}`,
+        'history-log: 退休旧 <historylogs> 时 turn 已关闭或 step 已结束（abort/竞态），本次跳过',
+      )
+      return
+    }
+    const nodes = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : []
+    const visible = new Set(nodes)
+    const seqs = []
+    for (const seq of pending.stale) {
+      // Compaction / rewind may already have replaced the node: re-check the
+      // live surface before citing it (mnemon does the same).
+      if (!visible.has(seq)) continue
+      try {
+        session.append('developer/message', {
+          turn: pending.turn,
+          step: pending.step,
+          message: {
+            id: randomUUID(),
+            role: 'developer',
+            content: [],
+            source: { kind: name, form: HISTORYLOG_RETIRED_FORM },
+          },
+        }, {
+          surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
+          sourceEventSeqs: [seq],
+        })
+        seqs.push(seq)
+      } catch (error) {
+        warnOnce(
+          warn,
+          `retire:${seq}:${error?.code ?? error?.message ?? error}`,
+          `history-log: 退休旧 <historylogs>（seq ${seq}）失败（${error?.message ?? error}），下一轮再试`,
+        )
+      }
+    }
+    if (seqs.length > 0) noteRetire(seqs.length, seqs)
+  } catch (error) {
+    warnOnce(
+      warn,
+      `retire-outer:${error?.code ?? error?.message ?? error}`,
+      `history-log: 退休旧 <historylogs> 流程异常（${error?.message ?? error}）`,
+    )
+  }
+}
+
+/**
+ * The plugin's single `session/event` listener.
+ *
+ * Two jobs, both O(1) for sessions that hold no pending plan:
+ *
+ *   1. track the open `(turn, step)` of every session (needed by retirement);
+ *   2. commit the retirement prepared by the matching `agent/pre-step` pass:
+ *      the matching `step/start` queues one microtask, and `user/message` /
+ *      `step/end` double as the L3 probe (did the host really write our
+ *      message?) and as the cleanup point.
+ *
+ * Post-commit semantics matter: this runs after the event is in the log and
+ * folded into the surface, so `session.surface.nodes` already reflects it.
+ * Must stay synchronous — the emit mode does not await listeners.
+ */
+function onSessionEvent(session, event, warn) {
+  if (session === null || typeof session !== 'object') return
+  if (event === null || typeof event !== 'object') return
+  // Our own retirement writes must never re-enter the planner.
+  if (event.type === 'developer/message') return
+  const turn = typeof event.data?.turn === 'number' ? event.data.turn : undefined
+  const step = typeof event.data?.step === 'number' ? event.data.step : undefined
+
+  switch (event.type) {
+    case 'turn/start':
+      openBySession.set(session, { turn: turn ?? null, step: null })
+      break
+    case 'step/start': {
+      const open = openBySession.get(session)
+      if (open === undefined) openBySession.set(session, { turn: turn ?? null, step: step ?? null })
+      else {
+        open.turn = turn ?? open.turn
+        open.step = step ?? null
+      }
+      break
+    }
+    case 'step/end': {
+      const open = openBySession.get(session)
+      if (open !== undefined && (turn === undefined || open.turn === turn)) open.step = null
+      break
+    }
+    case 'turn/end':
+      openBySession.delete(session)
+      break
+    default:
+      break
+  }
+
+  const pending = pendingBySession.get(session)
+  if (pending === undefined) return
+
+  if (event.type === 'step/start'
+    && pending.retireQueued !== true
+    && pending.turn === turn
+    && pending.step === step) {
+    pending.retireQueued = true
+    if (pending.stale.length > 0) {
+      // Not a style choice: appending here would throw (see retireBlocks).
+      queueMicrotask(() => retireBlocks(session, pending, warn))
+    }
+  }
+
+  // F1 (REVIEW-02 §3): an assistant event with this step's coordinates proves
+  // the step really reached the model. A step that is cancelled (Esc) or whose
+  // prepareRequest throws never gets here, so an unadmitted injection in such a
+  // step says nothing about host support. (request/header is *not* usable as a
+  // signal: the host writes it only for the first request or when the header
+  // changes — agent.ts:681-690.)
+  if ((event.type === 'assistant/attempt' || event.type === 'assistant/message')
+    && pending.turn === turn
+    && (step === undefined || pending.step === step)) {
+    pending.reachedModel = true
+  }
+
+  const admitted = event.type === 'user/message'
+    && pending.injectedId !== undefined
+    && event.data?.id === pending.injectedId
+  if (admitted) {
+    pending.admitted = true
+    // Diagnostics only: the host's event carries its seq on most builds; fall
+    // back to the log length so a host that omits it still reports a number.
+    lastAdmittedSeq = typeof event.seq === 'number'
+      ? event.seq
+      : (typeof session.seq === 'number' ? session.seq - 1 : null)
+    if (messageDecisionMode === 'unknown') messageDecisionMode = 'messages'
+    return
+  }
+
+  if (event.type === 'step/end' && pending.turn === turn && pending.step === step) {
+    // Downgrade only on positive evidence that the host ignored our message:
+    // the step must have reached the model (an assistant event exists), must
+    // not have been cancelled, and must not have admitted the injection. A
+    // cancelled step or a failed prepareRequest is not host incapability
+    // (REVIEW-02 F1), so it warns nothing and keeps the new path.
+    if (pending.injectedId !== undefined
+      && pending.admitted !== true
+      && pending.signal?.aborted !== true
+      && pending.reachedModel === true) {
+      messageDecisionMode = 'legacy'
+      warnOnce(
+        warn,
+        'message-decision-ignored',
+        'history-log: 宿主没有把 pre-step 返回的消息写入会话（不支持 decision.messages），已回退到 0.6.1 的会话追加模式',
+      )
+    }
+    pendingBySession.delete(session)
+    return
+  }
+
+  if (event.type === 'turn/end' && (turn === undefined || pending.turn === turn)) {
+    pendingBySession.delete(session)
+  }
+}
+
+/**
+ * One `agent/pre-step` pass: inject the block into the step's message list and
+ * plan the retirement of the blocks it supersedes.
+ *
+ * The two halves live on different channels on purpose. `decision.messages` can
+ * only *add* a message (the host writes every entry with `surfaceOp: 'append'`,
+ * in order, after `step/start`), so "clear the previous block" needs a second,
+ * step-scoped event — the empty `developer/message` that `retireBlocks` writes
+ * one microtask later. Both happen inside the same step, so the surface ends up
+ * with exactly one live `<historylogs>` node at the newest position.
+ *
+ * Rules (mirroring the 0.6.1 list, with rule 5 dropped and 6-7 replaced):
+ *
+ *   1. subagent → untouched (and no plan is recorded);
+ *   2. no `session.append` → one warning, nothing written (retirement needs it);
+ *   3. same `turn` + same `enabled` → `same-turn`;
+ *   4. switch off / empty render → inject nothing but still retire every old
+ *      block (`retired-only`): switching injection off **clears** the surface;
+ *   5. the `system/message` head is the host's business: it writes the prompt
+ *      between `step/start` and `decision.messages`, so the full guard is gone
+ *      — only `surfaceHeadOk()` remains (surface empty or node 0 already the
+ *      system prompt; REVIEW-02 F4). The legacy path keeps `hasSystemHead`;
+ *   6. a new turn → append one message to `decision.messages`, never a new
+ *      array and never a replacement of what `next()` returned (the turn's own
+ *      user message lives there);
+ *   7. the host must honour `messages` (L1/L2 probes); if it does not, warn
+ *      once and run `syncBlock` — the 0.6.1 append+replace path — from then on.
+ *
+ * Retirement idempotence: the plan is built only on the single pass per turn
+ * that `injectionTurnState` lets through, and that pass runs *before*
+ * `step/start`, i.e. before this turn's own message exists — so on the normal
+ * path `stale` names blocks of earlier turns only. **Exception (F2,
+ * REVIEW-02):** flipping `historys.enabled` mid-turn re-evaluates the pass
+ * (`enabled` participates in the dedupe), and then the block injected earlier
+ * in the same turn *is* in `stale` and gets retired — that is the intended
+ * "switch off clears the surface" behaviour, not self-destruction.
+ *
+ * @param {object} ctx plugin context (workspace projection)
+ * @param {object} settings normalized config
+ * @param {object} payload `agent/pre-step` payload
+ * @param {object} decision what `next()` returned
+ * @param {Function} warn logger.warn, or undefined
+ * @returns {object} the decision to hand back to the host
+ */
+
+function injectBlock(ctx, settings, payload, decision, warn) {
+  const agent = payload?.agent
+  if (subagentDepth(agent) > 0) {
+    noteSync('subagent', 0)
+    return decision
+  }
+  const session = agent?.session
+  if (session === null || typeof session !== 'object' || typeof session.append !== 'function') {
+    noteSync('unavailable', 0)
+    warnOnce(
+      warn,
+      'no-session-append',
+      'history-log: 当前会话不支持 session.append（宿主版本过旧），已跳过 <historylogs> 会话注入',
+    )
+    return decision
+  }
+
+  const legacy = () => {
+    syncBlock(ctx, settings, agent, payload, warn)
+    return decision
+  }
+
+  if (messageDecisionMode === 'legacy') return legacy()
+
+  const turn = payload?.turn
+  const step = payload?.step
+  // L1 (payload) + L2 (decision) probes. Both must be arrays: an old host that
+  // never learned `messages` would read `decision.messages.length` on the object
+  // we return and fail the whole turn, so the shape is decided *before* it goes
+  // back — never by returning first and observing later.
+  if (!Array.isArray(payload?.messages)
+    || !Array.isArray(decision.messages)
+    || typeof turn !== 'number'
+    || typeof step !== 'number') {
+    messageDecisionMode = 'legacy'
+    warnOnce(
+      warn,
+      'legacy-host',
+      'history-log: 宿主不支持 pre-step 消息注入（decision.messages），已回退到 0.6.1 的会话追加模式',
+    )
+    return legacy()
+  }
+
+  const enabled = settings.historylogsEnabled === true
+  const previous = injectionTurnState.get(session)
+  if (previous !== undefined && previous.turn === turn && previous.enabled === enabled) {
+    noteSync('same-turn', 0)
+    return decision
+  }
+  // Recorded before the work below: one attempt per turn, even when it fails.
+  if (!injectionTurnState.has(session)) {
+    injectionTurnStateLive += 1
+    injectionTurnStateRegistry?.register(session, 0)
+  }
+  injectionTurnState.set(session, { turn, enabled })
+
+  // Every block on the surface right now belongs to an earlier turn: this
+  // turn's own message cannot exist yet (pre-step runs before step/start).
+  const stale = liveInjections(session).map((entry) => entry.seq)
+  const block = enabled ? historyBlockSync(ctx, settings, agent, warn) : ''
+  const pending = {
+    turn,
+    step,
+    signal: payload.signal,
+    stale,
+    retireQueued: false,
+    admitted: false,
+    reachedModel: false,
+    injectedId: undefined,
+  }
+  pendingBySession.set(session, pending)
+  lastAdmittedSeq = null
+
+  if (!block) {
+    // Nothing to inject this pass — but the old blocks still have to go:
+    // switching injection off clears the surface instead of keeping a stale
+    // copy around (PLAN-02 §6.1).
+    noteSync(
+      stale.length > 0 ? 'retired-only' : enabled ? 'empty' : 'disabled',
+      0,
+      { seq: stale.at(-1) ?? null },
+    )
+    return decision
+  }
+
+  if (!surfaceHeadOk(session)) {
+    // F4: node 0 of the surface is not the host's protected system head, so a
+    // user message injected now could make the log unloadable. The prepared
+    // `stale` plan still runs (retirement is legal in this state).
+    noteSync('no-system-head', block.length, { seq: stale.at(-1) ?? null })
+    return decision
+  }
+
+  const text = `${HISTORYLOG_PREFIX}\n${block}`
+  const message = {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: name, form: HISTORYLOG_FORM },
+  }
+  pending.injectedId = message.id
+  noteSync('injected', block.length)
+  return { ...decision, messages: [...decision.messages, message] }
+}
+
+/**
+ * Legacy fallback (0.6.1 behaviour): keep exactly one `<historylogs>` block on
+ * the session surface with `session.append` + `surfaceOp: replace`.
+ *
+ * Only reached when the host does not honour `decision.messages`
+ * (`injectBlock` L1/L2 probes, or a global downgrade after the L3 probe saw the
+ * message never land). Everything below still applies verbatim on that path,
+ * including the `hasSystemHead` guard, because this write happens *before*
+ * `step/start` and can therefore race the host's system prompt.
+ *
+ * Called from the global `agent/pre-step` listener after the rest of the chain
+ * ran and only for `enter` decisions. The host fires that event once per model
+ * step, but the block is wanted **once per user turn** (PLAN-06), so the rules
+ * are:
+ *
+ *   1. subagent (`delegationDepth`/`subagentDepth` > 0) → untouched;
+ *   2. no `session.append` (old host) → one warning, no injection, never a
+ *      fallback to request rewriting;
+ *   3. same `turn` and same `enabled` as the last pass for this session → skip
+ *      (`same-turn`): the first step of the turn already served it, and later
+ *      steps (including ones after `history_add`) must not write;
+ *   4. `historys.enabled: false` or an empty render → **write nothing**
+ *      (`disabled` / `empty`), and keep whatever block is already on the
+ *      surface (`kept`): switching injection off must never touch the log
+ *      again. The stale block disappears at the next pass that has content,
+ *      because that append replaces it;
+ *   5. no `system/message` on the surface yet → `no-system-head`, nothing
+ *      written: a user message ahead of the protected system head makes the
+ *      session unloadable (see `hasSystemHead`);
+ *   6. a new `turn` → append one fresh `user/message` (`source.form: 'recall'`)
+ *      whose `surfaceOp` **replaces** the newest existing block, so the surface
+ *      keeps one effective injection instead of growing a second node. This
+ *      happens even when the rendered text is identical, because the block
+ *      belongs at the tail of the new turn;
+ *   7. `turn` missing (host did not pass it) → no turn dedupe; an identical
+ *      render keeps the existing node (`unchanged`), anything else takes the
+ *      same replace-the-newest append.
+ *
+ * This path writes **no step-scoped event**: `agent/pre-step` runs before
+ * `step/start` and the host requires a `developer/message` inside an open step,
+ * so a retirement attempted here is what made 0.6.0 sessions unloadable. On the
+ * legacy path blocks are therefore replaced one per turn (newest first) and
+ * never deleted; on the message-decision path `retireBlocks` does the clearing
+ * inside the step instead. Replacing the old node *in the same append* also
+ * means a throwing append cannot lose the only visible block: the old one
+ * simply stays.
+ */
+function syncBlock(ctx, settings, agent, payload, warn) {
+  if (subagentDepth(agent) > 0) {
+    noteSync('subagent', 0)
+    return
+  }
+  const session = agent?.session
+  if (session === null || typeof session !== 'object' || typeof session.append !== 'function') {
+    noteSync('unavailable', 0)
+    warnOnce(
+      warn,
+      'no-session-append',
+      'history-log: 当前会话不支持 session.append（宿主版本过旧），已跳过 <historylogs> 会话注入',
+    )
+    return
+  }
+
+  // One injection per user turn, not per model step: `agent/pre-step` fires
+  // for every step of a turn (and again after each tool batch), while the block
+  // is wanted once per turn. `enabled` participates in the comparison, so
+  // flipping the switch mid-turn still takes effect instead of being swallowed
+  // by the skip (it now means "write nothing", rule 4). `turn` absent on a host
+  // that does not pass it: skip the dedupe entirely and fall back to the older
+  // render-and-compare path.
+  const turn = payload?.turn
+  const enabled = settings.historylogsEnabled === true
+  if (turn !== undefined) {
+    const previous = injectionTurnState.get(session)
+    if (previous !== undefined && previous.turn === turn && previous.enabled === enabled) {
+      noteSync('same-turn', 0)
+      return
+    }
+    // Recorded before the work below: one attempt per turn, even when it fails.
+    if (!injectionTurnState.has(session)) {
+      injectionTurnStateLive += 1
+      injectionTurnStateRegistry?.register(session, 0)
+    }
+    injectionTurnState.set(session, { turn, enabled })
+  }
+
+  const existing = liveInjections(session)
+  const block = settings.historylogsEnabled ? historyBlockSync(ctx, settings, agent, warn) : ''
+
+  if (!block) {
+    // Nothing to inject this pass, so nothing is written — a switch-off (or an
+    // empty render) must never append a retirement event again. An existing
+    // block stays on the surface until a later pass with content replaces it.
+    noteSync(
+      existing.length > 0 ? 'kept' : settings.historylogsEnabled ? 'empty' : 'disabled',
+      0,
+      { seq: existing.at(-1)?.seq ?? null },
+    )
+    return
+  }
+
+  if (!hasSystemHead(session)) {
+    // The host's system prompt is not on the surface yet: injecting now would
+    // put a user message in front of the protected head and make the log
+    // unloadable. Skip without writing; a later turn injects normally.
+    noteSync('no-system-head', block.length)
+    return
+  }
+
+  const text = `${HISTORYLOG_PREFIX}\n${block}`
+  const latest = existing.at(-1)
+  if (turn === undefined && latest !== undefined && latest.text === text) {
+    // Fallback path only (no `turn` on this host): an identical render keeps
+    // the existing node instead of stacking a duplicate.
+    noteSync('unchanged', block.length, { seq: latest.seq })
+    return
+  }
+
+  if (existing.length > 1) {
+    // Leftovers of 0.6.0: only the newest block is replaced, the older ones
+    // stay on the surface untouched, and the user hears about it once.
+    warnOnce(
+      warn,
+      `multi-block:${session.id ?? 'session'}`,
+      `history-log: 会话表面上有 ${existing.length} 份 <historylogs>（旧版本残留）；本次只替换最新一份，其余保留`,
+    )
+  }
+
+  // `sourceEventSeqs` lives on the event envelope (not in `data`) and must cite
+  // every node the replacement shadows — here exactly the newest block.
+  const options = latest === undefined
+    ? { surfaceOp: 'append' }
+    : {
+      surfaceOp: { op: 'replace', startSeq: latest.seq, endSeq: latest.seq },
+      sourceEventSeqs: [latest.seq],
+    }
+  let event
+  try {
+    event = session.append('user/message', {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: name, form: HISTORYLOG_FORM },
+    }, options)
+  } catch (error) {
+    noteSync('error', 0)
+    warnOnce(
+      warn,
+      `append:${error?.code ?? error?.message ?? error}`,
+      `history-log: 追加 <historylogs> 会话消息失败（${error?.message ?? error}），本回合跳过注入`,
+    )
+    return
+  }
+  noteSync('appended', block.length, { injected: event?.seq ?? null })
+}
+
+/* --------------------------------------------- settings panel endpoint (/api) */
+
+/**
+ * `GET/POST /history-log/api` — the DSH settings panel reads the live config
+ * here and writes edits back through the profile patch.
+ *
+ * The body is the same document `readConfig` produces (flat top-level keys plus
+ * one `historys` object), so the panel never has to know plugin internals:
+ * GET → edit fields → POST the whole document back.
+ */
+const CONFIG_ROUTE = '/history-log/api'
+const CONFIG_BODY_LIMIT = 64 * 1024
+
+function configDocument(settings) {
+  return {
+    historys: {
+      enabled: settings.historylogsEnabled,
+      entries: settings.historylogsEntries,
+      days: settings.historylogsDays,
+      maxChars: settings.historylogsMaxChars,
+    },
+    workspace: settings.workspace,
+    dir: settings.dir,
+    timezone: settings.timezone,
+    timeFormat: settings.timeFormat.text,
+    maxChars: settings.maxChars,
+    readEntries: settings.readEntries,
+    recentEntries: settings.recentEntries,
+    recentDays: settings.recentDays,
+    listLimit: settings.listLimit,
+    search: {
+      limit: settings.searchLimit,
+      days: settings.searchDays,
+      maxLines: settings.searchMaxLines,
+    },
+    guard: settings.guard,
+    allowSubagents: settings.allowSubagents,
+    dedupeMs: settings.dedupeMs,
+  }
+}
+
+/**
+ * Strict validation for the panel write path: unlike `readConfig`, a bad value
+ * is an error the user must see, never a silent fallback.
+ * @returns {object} only the keys the request actually carried
+ */
+function readConfigPatch(input) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('请求体必须是 JSON 对象（形状同 GET 返回的配置文档）')
+  }
+  const number = (value, label, min, max) => {
+    const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
+    if (typeof parsed !== 'number' || !Number.isFinite(parsed)) {
+      throw new Error(`${label} 应为数字（收到 ${describeConfigValue(value)}）`)
+    }
+    if (!Number.isInteger(parsed)) {
+      throw new Error(`${label} 应为整数（收到 ${describeConfigValue(value)}）`)
+    }
+    if (parsed < min || parsed > max) throw new Error(`${label} 应在 ${min}–${max} 之间（收到 ${parsed}）`)
+    return parsed
+  }
+  const bool = (value, label) => {
+    if (typeof value !== 'boolean') {
+      throw new Error(`${label} 应为 true/false（收到 ${describeConfigValue(value)}）`)
+    }
+    return value
+  }
+  const text = (value, label, allowEmpty = false) => {
+    if (typeof value !== 'string') throw new Error(`${label} 应为字符串（收到 ${describeConfigValue(value)}）`)
+    const trimmed = value.trim()
+    if (!trimmed && !allowEmpty) throw new Error(`${label} 不能为空`)
+    return trimmed
+  }
+  const patch = {}
+  if (Object.hasOwn(input, 'workspace')) patch.workspace = text(input.workspace, 'workspace', true)
+  if (Object.hasOwn(input, 'dir')) patch.dir = text(input.dir, 'dir')
+  if (Object.hasOwn(input, 'timezone')) {
+    const zone = text(input.timezone, 'timezone')
+    if (makeZoneFormatter(zone) === null) {
+      throw new Error(`timezone 无效：${zone}（请用 IANA 名称，例如 Asia/Shanghai）`)
+    }
+    patch.timezone = zone
+  }
+  if (Object.hasOwn(input, 'timeFormat')) {
+    const format = text(input.timeFormat, 'timeFormat')
+    if (compileTimeFormat(format) === null) {
+      throw new Error(`timeFormat 无效：${format}（只支持 HH/MM/SS 三个占位）`)
+    }
+    patch.timeFormat = format
+  }
+  if (Object.hasOwn(input, 'maxChars')) patch.maxChars = number(input.maxChars, 'maxChars', 1, 4000)
+  if (Object.hasOwn(input, 'readEntries')) patch.readEntries = number(input.readEntries, 'readEntries', 1, 1000)
+  if (Object.hasOwn(input, 'recentEntries')) {
+    patch.recentEntries = number(input.recentEntries, 'recentEntries', 1, 200)
+  }
+  if (Object.hasOwn(input, 'recentDays')) patch.recentDays = number(input.recentDays, 'recentDays', 1, 365)
+  if (Object.hasOwn(input, 'listLimit')) patch.listLimit = number(input.listLimit, 'listLimit', 1, 500)
+  if (Object.hasOwn(input, 'guard')) patch.guard = bool(input.guard, 'guard')
+  if (Object.hasOwn(input, 'allowSubagents')) {
+    patch.allowSubagents = bool(input.allowSubagents, 'allowSubagents')
+  }
+  if (Object.hasOwn(input, 'dedupeMs')) patch.dedupeMs = number(input.dedupeMs, 'dedupeMs', 0, 3_600_000)
+  if (Object.hasOwn(input, 'search')) {
+    const raw = input.search
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('search 应为对象（limit/days/maxLines）')
+    }
+    const unknown = Object.keys(raw).filter((key) => !['limit', 'days', 'maxLines'].includes(key))
+    if (unknown.length > 0) throw new Error(`search 下有未知配置项：${unknown.join('、')}`)
+    const search = {}
+    if (Object.hasOwn(raw, 'limit')) search.limit = number(raw.limit, 'search.limit', 1, 200)
+    if (Object.hasOwn(raw, 'days')) search.days = number(raw.days, 'search.days', 1, 3650)
+    if (Object.hasOwn(raw, 'maxLines')) {
+      search.maxLines = number(raw.maxLines, 'search.maxLines', 1000, 2_000_000)
+    }
+    patch.search = search
+  }
+  if (Object.hasOwn(input, 'historys')) {
+    const raw = input.historylogs
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('historys 应为对象（enabled/entries/days/maxChars）')
+    }
+    // `side` / `order` / `header` / `tail` were removed in 0.7.0: they land in
+    // `unknown` and are refused by name instead of being silently persisted.
+    const unknown = Object.keys(raw).filter((key) => !HISTORYS_KEYS.includes(key))
+    if (unknown.length > 0) throw new Error(`historys 下有未知配置项：${unknown.join('、')}`)
+    const historys = {}
+    if (Object.hasOwn(raw, 'enabled')) historys.enabled = bool(raw.enabled, 'historys.enabled')
+    if (Object.hasOwn(raw, 'entries')) historys.entries = number(raw.entries, 'historys.entries', 1, 200)
+    if (Object.hasOwn(raw, 'days')) historys.days = number(raw.days, 'historys.days', 1, 90)
+    if (Object.hasOwn(raw, 'maxChars')) historys.maxChars = number(raw.maxChars, 'historys.maxChars', 200, 20_000)
+    patch.historylogs = historys
+  }
+  return patch
+}
+
+/**
+ * Browser-facing guard: this route lives on the host's own server, which has no
+ * auth of its own, so anything that can reach the port can rewrite the config.
+ * Same four rules as `@vertixara/dsh-prompt-manager` (the installed reference):
+ * loopback Host (DNS rebinding), same-origin when Origin is present, JSON only
+ * for POST (simple requests cannot set it, so no preflight bypass), bounded body.
+ */
+function configRequestRejection(request) {
+  const hostHeader = String(request.headers?.host ?? '').trim().toLowerCase()
+  if (!hostHeader) return { status: 403, error: '缺少 Host 头' }
+  const hostName = hostHeader.replace(/:\d+$/, '')
+  if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(hostName)) {
+    return { status: 403, error: '只接受来自本机回环地址的请求' }
+  }
+  const origin = request.headers?.origin
+  if (typeof origin === 'string' && origin) {
+    let originHost = ''
+    try {
+      originHost = new URL(origin).host
+    } catch {
+      return { status: 403, error: 'Origin 头格式不合法' }
+    }
+    if (originHost !== String(request.headers?.host ?? '')) {
+      return { status: 403, error: '跨来源请求已拒绝' }
+    }
+  }
+  if (request.method === 'POST') {
+    const type = String(request.headers?.['content-type'] ?? '').toLowerCase()
+    if (!type.startsWith('application/json')) {
+      return { status: 415, error: 'POST 需要 content-type: application/json' }
+    }
+    const length = Number(request.headers?.['content-length'] ?? 0)
+    if (Number.isFinite(length) && length > CONFIG_BODY_LIMIT) {
+      return { status: 413, error: '请求体过大（上限 64KiB）' }
+    }
+  }
+  return null
+}
+
+/**
+ * Locate our own profile entry in `configEditor`. The id comes from the
+ * profile patch (`history-log`), the name from `package.json`; either matches.
+ */
+function configEntryOf(ctx) {
+  let editor
+  try {
+    editor = typeof ctx.get === 'function' ? ctx.get('configEditor') : undefined
+  } catch {
+    editor = undefined
+  }
+  if (!editor || typeof editor.entries !== 'function' || typeof editor.edit !== 'function') {
+    return { editor: null, entry: null }
+  }
+  let entry = null
+  try {
+    const rows = editor.entries()
+    entry = rows.find((row) => row?.options?.id === ENTRY_ID
+      || row?.options?.name === PACKAGE_NAME)
+    entry ??= rows.find((row) => String(row?.options?.name ?? '').endsWith('dsh-history-log'))
+  } catch {
+    entry = null
+  }
+  return { editor, entry }
+}
+
+/**
+ * Build the settings-panel handler. GET returns the live config document, POST
+ * shallow-merges one back through `configEditor` (the profile patch), so a save
+ * survives restarts and re-applies this plugin's config.
+ */
+function createConfigHandler(ctx, settings, log) {
+  return async function configHandler(request, response) {
+    const send = (status, value) => {
+      try {
+        response.statusCode = status
+        response.setHeader('content-type', 'application/json; charset=utf-8')
+        response.setHeader('cache-control', 'no-store')
+        response.end(JSON.stringify(value))
+      } catch {
+        /* the socket is already gone; nothing left to tell */
+      }
+    }
+    try {
+      const rejection = configRequestRejection(request)
+      if (rejection) return send(rejection.status, { ok: false, error: rejection.error })
+      const liveSettings = () => {
+        const { entry } = configEntryOf(ctx)
+        if (!entry) return settings
+        try {
+          return readConfig(entry.options?.config ?? {})
+        } catch {
+          return settings
+        }
+      }
+      if (request.method === 'GET') {
+        const document = configDocument(liveSettings())
+        // Both shapes in one body: a flat document, and `{ok, settings}`.
+        return send(200, { ...document, ok: true, settings: document })
+      }
+      if (request.method !== 'POST') return send(405, { ok: false, error: '只支持 GET 与 POST' })
+
+      let raw = ''
+      for await (const chunk of request) {
+        raw += chunk
+        // A chunked body carries no content-length, so bound the stream too.
+        if (raw.length > CONFIG_BODY_LIMIT) {
+          return send(413, { ok: false, error: '请求体过大（上限 64KiB）' })
+        }
+      }
+      if (!raw.trim()) return send(400, { ok: false, error: '请求体为空：POST 需要完整配置文档' })
+      let input
+      try {
+        input = JSON.parse(raw)
+      } catch {
+        return send(400, { ok: false, error: '请求体不是合法 JSON' })
+      }
+      let patch
+      try {
+        patch = readConfigPatch(input)
+      } catch (error) {
+        return send(400, { ok: false, error: error?.message ?? String(error) })
+      }
+      if (Object.keys(patch).length === 0) {
+        return send(400, { ok: false, error: '请求体里没有可写入的配置项' })
+      }
+
+      const { editor, entry } = configEntryOf(ctx)
+      if (!editor || !entry) {
+        return send(501, {
+          ok: false,
+          error: '宿主未提供 configEditor 服务，配置无法持久化；请直接改 profile 的 cordis.patch.yml 后重启 DSH',
+        })
+      }
+      let written = null
+      try {
+        await editor.edit(entry, (current) => {
+          const next = { ...current, ...patch }
+          // `historys`/`search` are one unit each: a partial object keeps the
+          // keys it omits instead of dropping them from the profile.
+          if (patch.historylogs) next.historylogs = { ...(current?.historylogs ?? {}), ...patch.historylogs }
+          if (patch.search) next.search = { ...(current?.search ?? {}), ...patch.search }
+          written = next
+          return next
+        })
+      } catch (error) {
+        const message = String(error?.message ?? error)
+        const status = /not volatile|overridden by a home patch|overlay/i.test(message) ? 409 : 400
+        return send(status, { ok: false, error: `写入失败：${message}` })
+      }
+      const document = configDocument(readConfig(written ?? {}))
+      return send(200, { ...document, ok: true, settings: document })
+    } catch (error) {
+      log.warn?.(`history-log: 配置端点出错（${error?.message ?? error}）`)
+      send(500, { ok: false, error: `读写出错：${error?.message ?? error}` })
+    }
+  }
+}
+
+
+/* ----------------------------------------------------------------- render */
+
+/**
+ * Shape a thrown error as a tool result. `code` (e.g. `EWORKSPACE`) is copied
+ * to the top level so callers can branch on it without parsing the message.
+ */
+function toFailure(error) {
+  const result = { ok: false, error: { message: error instanceof Error ? error.message : String(error) } }
+  if (typeof error?.code === 'string' && error.code) result.code = error.code
+  return result
+}
+
+function failure(value, label) {
+  const code = typeof value?.code === 'string' && value.code ? `（${value.code}）` : ''
+  return [{
+    type: 'text',
+    text: `${label} 失败${code}：${value?.error?.message ?? '未知错误'}`,
+  }]
+}
+
+/**
+ * Truncation flags in a uniform shape. `truncated` stays a boolean (rows ||
+ * days) for callers written against the old result, while `truncatedBy` says
+ * which half actually got cut; both shapes are accepted here.
+ */
+function truncationOf(value) {
+  const detail = value?.truncatedBy
+  const legacy = value?.truncated === true
+  return {
+    text: typeof detail?.text === 'boolean' ? detail.text : legacy,
+    rows: typeof detail?.rows === 'boolean' ? detail.rows : legacy,
+    days: detail?.days === true,
+  }
+}
+
+function paintAdd(value) {
+  if (value.ok === false) return failure(value, 'history_add')
+  if (value.duplicate) {
+    return [{
+      type: 'text',
+      text: `history_add · 与刚写入的摘要重复，已跳过（${value.line}）· 该文件共 ${value.entries} 条`,
+    }]
+  }
+  const created = value.created ? '（新建文件）' : ''
+  const cut = truncationOf(value).text ? '（超过字数上限，已截断）' : ''
+  return [{
+    type: 'text',
+    text: `history_add · ${value.relativePath} · ${value.line}${created}${cut} · 该文件共 ${value.entries} 条`,
+  }]
+}
+
+function paintRead(value) {
+  if (value.ok === false) return failure(value, 'history_read')
+  if (value.mode === 'recent') {
+    if (!value.content) return [{ type: 'text', text: `## ${value.end}（今天）\n无` }]
+    // Two independent reasons for an incomplete view, two independent notes.
+    const cut = truncationOf(value)
+    const notes = []
+    if (cut.rows) notes.push(`只显示最近 ${value.entries} 条`)
+    if (cut.days) notes.push(`只显示最近 ${value.daysShown ?? '?'} 天`)
+    const head = notes.length > 0
+      ? `（${notes.join('；')}，更早的历史用 history_read/history_list 查看）\n`
+      : ''
+    return [{ type: 'text', text: `${head}${value.content}` }]
+  }
+  if (!value.exists) {
+    return [{ type: 'text', text: `history_read · ${value.date} 还没有记录（${value.relativePath}）` }]
+  }
+  const ranged = value.from !== null || value.to !== null
+  if (ranged && value.matched === 0) {
+    return [{
+      type: 'text',
+      text: `history_read · ${value.relativePath} 在 ${rangeLabel(value)} 内没有记录（当天共 ${value.entries} 条）`,
+    }]
+  }
+  const head = truncationOf(value).rows
+    ? `（只显示最后 ${value.returned}/${value.matched} 条，全文见文件）\n`
+    : ''
+  const scope = ranged ? ` · ${rangeLabel(value)} 内 ${value.matched} 条` : ''
+  return [{
+    type: 'text',
+    text: `${value.relativePath} · ${value.entries} 条${scope}\n${head}${value.content}`,
+  }]
+}
+
+function rangeLabel(value) {
+  const from = value.from ?? '00:00'
+  const to = value.to ?? '23:59'
+  return `${from}–${to}`
+}
+
+function paintList(value) {
+  if (value.ok === false) return failure(value, 'history_list')
+  if (!value.dirExists) {
+    return [{ type: 'text', text: `history_list · ${value.relativeDir} 还不存在（第一条记录会自动创建）` }]
+  }
+  if (!value.files.length) {
+    return [{ type: 'text', text: `history_list · ${value.relativeDir} 下还没有日志` }]
+  }
+  const body = value.files
+    .map((file) => `${file.date} · ${file.entries} 条 · ${file.bytes} B · 改于 ${stamp(file.modified)}`)
+    .join('\n')
+  return [{ type: 'text', text: `history_list · 共 ${value.total} 天\n${body}` }]
+}
+
+/**
+ * Render a search result. The first line always carries the honest count
+ * (`totalHits`, not the limited `returned`); the second line, when present,
+ * says why the view is incomplete. `settings` is only read for the configured
+ * day window, so the hint names the number the user can actually change.
+ */
+function paintSearch(value, settings) {
+  if (value.ok === false) return failure(value, 'history_search')
+  const stats = `扫描 ${value.daysScanned} 天 · ${value.entriesScanned} 条记录`
+  if (value.totalHits === 0) {
+    return [{ type: 'text', text: `history_search · 没有找到「${value.query}」（${stats}）` }]
+  }
+  const lines = [`history_search · "${value.query}" · 命中 ${value.totalHits} 条（${stats}）`]
+  const notes = []
+  if (value.truncated?.rows) {
+    const end = value.sort === 'oldest' ? '最早' : '最新'
+    notes.push(`只显示${end} ${value.returned}/${value.totalHits} 条，缩小 from/to 或加大 limit`)
+  }
+  if (value.truncated?.scan === 'days') {
+    notes.push(`只扫了最近 ${settings?.searchDays ?? 30} 天，更早的用 from 指定`)
+  }
+  if (notes.length > 0) lines.push(`（${notes.join('；')}）`)
+  if (value.content) lines.push(value.content)
+  return [{ type: 'text', text: lines.join('\n') }]
+}
+
+/** `2026-11-02T23:01:54.000Z` -> `2026-11-02 23:01` (UTC, as recorded). */
+function stamp(iso) {
+  if (typeof iso !== 'string') return '未知'
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(iso)
+  return match ? `${match[1]} ${match[2]}` : iso
+}
+
+function paintStatus(value) {
+  if (value.ok === false) return failure(value, 'history_status')
+  const dir = value.dirExists ? '目录存在' : '目录不存在'
+  const today = value.exists ? `今天 ${value.entries} 条` : '今天还没有记录'
+  return [{
+    type: 'text',
+    text: `history_status · ${value.workspace}\n${dir} · ${value.date}（${value.time} · ${value.timezone}）${today} · ${value.relativePath}`,
+  }]
+}
+
+/* ----------------------------------------------------------------- tools */
+
+export function apply(ctx, config = {}) {
+  const log = typeof ctx.logger === 'function' ? ctx.logger(name) : (ctx.logger ?? console)
+  const settings = readConfig(config)
+  // A broken config degrades to the defaults instead of killing the plugin;
+  // the caller still gets told, once per fallback.
+  for (const warning of settings.warnings) {
+    if (typeof log?.warn === 'function') log.warn(warning)
+    else console.warn(warning)
+  }
+  let preStepRegistered = false
+  let routeReady = false
+
+  const tools = [
+    {
+      name: 'history_add',
+      description:
+        `往当前工作区的 ${settings.dir}/<日期>.md 追加一条对话流水。每个用户回合至少调用一次，且一回合可以多次调用：一个事件一条，按发生顺序追加，不要为了「只记一次」而合并或漏记。text 写一句话摘要（中文，讲清「用户要什么 + 结果/关键结论」，尽量 ≤${settings.maxChars} 字：这是软限制，超出也会照原样写入，只是读取时默认只看前 ${settings.maxChars} 字）。时间自动按配置的 timeFormat（${settings.timeFormat.text}）写入，目录和文件不存在自动创建（新文件带 "# 日期" 标题）；换行会压成一行、重复的时间前缀会去掉。读取时每条默认只显示前 ${settings.maxChars} 字，需要全文用 history_read 的 full:true。疑似密码/token/隐私的摘要会被拒绝。补记旧日期时再传 date/time。用户说不要记录时跳过本回合。`
+        + (settings.dedupeMs > 0 ? '开启了去重窗口：短时间内重复提交相同摘要会跳过。' : ''),
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: `一句话摘要（尽量 ≤${settings.maxChars} 字；软限制，超出照存不截断。写入前会压成一行并去掉重复的时间前缀，读取时默认只显示前 ${settings.maxChars} 字，全文用 full:true）` },
+          date: { type: 'string', description: '可选，补记某天，格式 YYYY-MM-DD；默认今天' },
+          time: { type: 'string', description: '可选，补记时间 HH:mm 或 HH:mm:ss；默认当前时间（补记旧日期时必填）' },
+        },
+        required: ['text'],
+      },
+      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintAdd(value) },
+      async execute(args = {}, exec) {
+        try {
+          return await addHistory(ctx, settings, args, exec)
+        } catch (error) {
+          return toFailure(error)
+        }
+      },
+    },
+    {
+      name: 'history_read',
+      description:
+        `读取流水日志。默认（不传 date、from、to）返回最近的多日视图：按日期升序分组，形如“## YYYY-MM-DD”后跟当天条目，今天标“（今天）”，没有记录的日期写“无”；从今天往前取到至少 ${settings.recentEntries} 条（最多回看 ${settings.recentDays} 天），因此凌晨也能直接看到昨天及更早的记录。传 date 时只读那一天；可用 from/to（HH:mm 或 HH:mm:ss，含端点）只取某个时间段（单日）；tail 在多日视图里也生效，按条数从最新一端截取；每条默认只显示前 ${settings.maxChars} 字，超出的写成 “…(剩余 n 字)”；传 full:true 返回未截断的全文。不会创建文件。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          date: { type: 'string', description: '可选，只读某一天 YYYY-MM-DD；省略且不带 from/to 时返回多日最近视图' },
+          tail: { type: 'number', description: `可选，最多返回最后多少条，默认 ${settings.readEntries}，范围 1–1000` },
+          from: { type: 'string', description: '可选，时间段起点 HH:mm 或 HH:mm:ss（含），例如 09:00；省略表示从当天第一条开始' },
+          to: { type: 'string', description: '可选，时间段终点 HH:mm 或 HH:mm:ss（含），例如 12:30；省略表示到当天最后一条' },
+          full: { type: 'boolean', description: `可选，true = 每条返回完整正文（默认只显示前 ${settings.maxChars} 字，其余写成 “…(剩余 n 字)”）` },
+        },
+      },
+      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintRead(value) },
+      async execute(args = {}, exec) {
+        try {
+          return await readHistory(ctx, settings, args, exec)
+        } catch (error) {
+          return toFailure(error)
+        }
+      },
+    },
+    {
+      name: 'history_list',
+      description:
+        `列出当前工作区 ${settings.dir}/ 下按日期命名的日志文件（日期倒序），带每份的条数、大小和修改时间。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          limit: { type: 'number', description: `可选，最多列出多少天，默认 ${settings.listLimit}` },
+        },
+      },
+      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintList(value) },
+      async execute(args = {}, exec) {
+        try {
+          return await listHistory(ctx, settings, args, exec)
+        } catch (error) {
+          return toFailure(error)
+        }
+      },
+    },
+    {
+      name: 'history_search',
+      description:
+        `按内容检索当前工作区的流水日志（${settings.dir}/<日期>.md）：只匹配条目正文（每行“[时间] ”之后的一句话摘要），日期标题和手写行不参与；默认忽略大小写，regex:true 时把 query 当 JS 正则。结果按日期倒序分组（sort:'oldest' 时整体改为正序），单次最多返回 ${settings.searchLimit} 条，超过时 totalHits 仍是真实命中数；每条默认只显示前 ${settings.maxChars} 字，full:true 不截断、返回完整正文。默认回看最近 ${settings.searchDays} 天，更早的日期用 from 指定；扫描行数超过上限会提前停止并标记 truncated.scan。不会创建或修改文件。查某天或某个时间段有哪些记录请用 history_read，只看有哪些日志文件请用 history_list。`,
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '要检索的关键词，1–200 字；regex:true 时按 JS 正则解释' },
+          regex: { type: 'boolean', description: '可选，true = query 按正则解释（仍受 ignoreCase 影响）；编译失败返回 EINVAL' },
+          ignoreCase: { type: 'boolean', description: '可选，默认 true = 忽略大小写' },
+          from: { type: 'string', description: '可选，起始日期 YYYY-MM-DD（含）；省略时默认回看 searchDays 天' },
+          to: { type: 'string', description: '可选，结束日期 YYYY-MM-DD（含）' },
+          limit: { type: 'number', description: `可选，最多返回多少条，默认 ${settings.searchLimit}，范围 1–200` },
+          sort: { type: 'string', enum: ['newest', 'oldest'], description: '可选，newest=日期倒序（默认，从最新一端取）；oldest=日期正序' },
+          full: { type: 'boolean', description: `可选，true = 每条返回完整正文（默认只显示前 ${settings.maxChars} 字，其余写成 “…(剩余 n 字)”）` },
+        },
+        required: ['query'],
+      },
+      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintSearch(value, settings) },
+      async execute(args = {}, exec) {
+        try {
+          return await searchHistory(ctx, settings, args, exec)
+        } catch (error) {
+          return toFailure(error)
+        }
+      },
+    },
+    {
+      name: 'history_status',
+      description: `查看流水日志的当前状态：工作区（配置的 workspace 或会话目录）、${settings.dir}/ 目录是否存在、今天文件路径与条数、当前时区时间。`,
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintStatus(value) },
+      async execute(args = {}, exec) {
+        try {
+          return await statusHistory(ctx, settings, args, exec)
+        } catch (error) {
+          return toFailure(error)
+        }
+      },
+    },
+  ]
+
+  // 子代理访问控制分两层，判定同源：
+  // 1) 注册层的 `when`（下面传给 `ctx.tools.register`）：宿主按 `when` 过滤每个
+  //    模型步骤的 admitted 集合，未通过的工具**连 schema 与描述都不下发**；子代理
+  //    直接调用（没有 step toolSet）则是 `unknown tool`。
+  // 2) `guarded.execute` 里的 ESUBAGENT：旧上下文里残留的调用、以及宿主不支持
+  //    `when` 时退化回“看得见但拒绝”，仍然拿到明确原因且不落盘。
+  // 两层都调用同一个 `subagentBlocked(agent, settings)`，不复制第二套规则，避免漂移。
+  const toolWhen = (context) => !subagentBlocked(context?.agent, settings)
+
+  for (const definition of tools) {
+    const execute = definition.execute
+    const guarded = {
+      ...definition,
+      async execute(args = {}, exec) {
+        if (subagentBlocked(exec?.agent, settings)) return subagentDenied(definition.name)
+        return execute(args, exec)
+      },
+    }
+    ctx.effect(
+      () => ctx.tools.register(guarded, { when: toolWhen }),
+      `dsh-history-log: ${definition.name} tool`,
+    )
+  }
+
+  /**
+   * Inject / retire the `<historylogs>` block from the host's step boundary.
+   *
+   * `agent/pre-step` runs before every model request and its payload carries the
+   * live `agent` (host `agentEvents` fuses the subject into the payload). From
+   * 0.6.2 the listener no longer writes the block: it appends one `user` message
+   * to `next()`'s decision, so the host writes it **at the newest position of
+   * the request** (after `step/start`, in `decision.messages` order, as
+   * `surfaceOp: 'append'`) — the same mechanism mnemon's memory snapshot and the
+   * first-party time-context plugin use. `retireBlocks` then clears the older
+   * blocks inside the step. The 0.6.1 append+replace path survives as the
+   * fallback for hosts that do not honour `decision.messages` (`injectBlock`).
+   *
+   * The listener is registered `global: true`: it must see every agent's step,
+   * not only the plugin's own scope. It is registered even while injection is
+   * disabled: switching the block off then only retires what is on the surface
+   * (PLAN-02 §6.1), and never leaves an old block behind.
+   *
+   * The handler runs after the rest of the chain (`next`) and only for `enter`
+   * decisions: a rejected step never reaches a request, so it must not touch the
+   * session. Errors are contained — a broken log must never block a turn.
+   */
+  const contributePreStep = () => {
+    if (typeof ctx.on !== 'function') return false
+    const warn = log.warn?.bind(log)
+    const handler = async (payload, next) => {
+      const decision = await next()
+      if (decision?.kind !== 'enter' || payload?.signal?.aborted === true) return decision
+      try {
+        return injectBlock(ctx, settings, payload, decision, warn)
+      } catch (error) {
+        noteSync('error', 0)
+        warnOnce(
+          warn,
+          `pre-step:${error?.code ?? error?.message ?? error}`,
+          `history-log: 注入 <historylogs> 失败（${error?.message ?? error}），本步跳过`,
+        )
+        return decision
+      }
+    }
+    try {
+      // `global: true` matches the host's event filter: a plugin-root listener
+      // registered without it is still visible to agent scopes today, but the
+      // explicit flag is the documented contract (other installed plugins
+      // register their cross-agent listeners the same way) and stays correct if
+      // the host ever stops treating root registrations as global by default.
+      ctx.on('agent/pre-step', handler, { global: true })
+      return true
+    } catch (error) {
+      log.warn?.(`history-log: 注册 agent/pre-step 监听失败（${error?.message ?? error}）`)
+      return false
+    }
+  }
+
+  /**
+   * The retirement half: a single global `session/event` listener.
+   *
+   * It sees every session's committed events (`{ global: true }`), tracks the
+   * open `(turn, step)` and, for the step that matches the plan `injectBlock`
+   * just prepared, queues the empty-developer retirement one microtask later.
+   * Without this listener an old block would stay on the surface forever, so a
+   * registration failure is reported (the injection half still works).
+   */
+  const contributeSessionEvents = () => {
+    if (typeof ctx.on !== 'function') return false
+    const warn = log.warn?.bind(log)
+    const handler = (session, event) => {
+      try {
+        onSessionEvent(session, event, warn)
+      } catch (error) {
+        warnOnce(
+          warn,
+          `session-event:${error?.code ?? error?.message ?? error}`,
+          `history-log: 处理 session/event 失败（${error?.message ?? error}）`,
+        )
+      }
+    }
+    try {
+      ctx.on('session/event', handler, { global: true })
+      return true
+    } catch (error) {
+      log.warn?.(`history-log: 注册 session/event 监听失败（${error?.message ?? error}），旧 <historylogs> 不会自动退休`)
+      return false
+    }
+  }
+
+  /**
+   * The settings panel's endpoint. `webServer` is optional: without it the
+   * plugin keeps working and the panel shows its own "no endpoint" state.
+   */
+  const contributeConfigRoute = (webServer) => {
+    if (!webServer || typeof webServer.register !== 'function') return false
+    const handler = createConfigHandler(ctx, settings, log)
+    const register = () => webServer.register({ kind: 'exact', path: CONFIG_ROUTE, handler })
+    try {
+      if (typeof ctx.effect === 'function') {
+        ctx.effect(
+          () => {
+            const dispose = register()
+            return () => {
+              try {
+                dispose?.()
+              } catch {
+                /* the host already dropped the route */
+              }
+            }
+          },
+          `dsh-history-log: ${CONFIG_ROUTE} route`,
+        )
+      } else {
+        register()
+      }
+      return true
+    } catch (error) {
+      log.warn?.(`history-log: 注册 ${CONFIG_ROUTE} 失败（${error?.message ?? error}），设置面板无法读写配置`)
+      return false
+    }
+  }
+
+  // No `systemPrompt` dependency and no request rewriting: the block rides the
+  // step's own message list (`agent/pre-step` → `decision.messages`), and the
+  // retirement rides `session/event` → `queueMicrotask` → `developer/message`.
+  preStepRegistered = contributePreStep()
+  const retireRegistered = contributeSessionEvents()
+
+  // `webServer` is an optional service. A bare `ctx.webServer` read throws
+  // ("cannot get property without inject") on cordis, so the optional-dependency
+  // fiber below is the only safe path — a host without `ctx.inject` simply has
+  // no endpoint, and the info line says so.
+  if (!routeReady && typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['webServer'], (inner) => {
+        contributeConfigRoute(inner.webServer)
+      })
+      routeReady = true
+    } catch (error) {
+      log.warn?.(
+        `history-log: ctx.inject('webServer') 不可用（${error?.message ?? error}），${CONFIG_ROUTE} 未注册`,
+      )
+    }
+  }
+
+  const routeNote = routeReady ? '' : `，配置端点未注册（宿主没有 webServer），设置面板只读`
+  const historyNote = !preStepRegistered
+    ? '，<historylogs> 会话注入监听注册失败'
+    : !retireRegistered
+      ? '，<historylogs> 注入已开，但 session/event 监听注册失败（旧块不会退休）'
+      : settings.historylogsEnabled
+        ? '，已开启 <historylogs> 注入（每轮在最新位置注入一份，旧块以空 developer 退休）'
+        : '，未开启 <historylogs> 自动注入（只退休旧块，不注入）'
+  log.info?.(
+    `dsh-history-log: 已注册 ${tools.length} 个工具，目录 ${settings.dir}，时间格式 ${settings.timeFormat.text}，时区 ${settings.timezone}`
+    + historyNote
+    + routeNote,
+  )
+}
+
+/**
+ * Cache sizes for `test/probe-low.mjs` (L1: the caches must stay bounded) and
+ * the live turn-state count for `test/probe-historys.mjs` (WeakMap keys are not
+ * observable, so a FinalizationRegistry-maintained counter reports how many
+ * sessions still hold state; it shrinks after GC).
+ * Read-only diagnostic hook; the host never calls it.
+ * @internal
+ */
+export function __stateSizes() {
+  return {
+    locks: locks.size,
+    recent: recent.size,
+    stats: stats.size,
+    cap: MAX_STATE_ENTRIES,
+    turnState: injectionTurnStateLive,
+  }
+}
+
+/**
+ * `<historylogs>` diagnostics for `test/probe-session-inject.mjs` /
+ * `test/probe-historys.mjs` (same contract as
+ * `__stateSizes`: read-only, never called by the host).
+ * @internal
+ */
+export function __historyState() {
+  return {
+    cache: blockCache.size,
+    cap: MAX_STATE_ENTRIES,
+    warned: warnedOnce.size,
+    reason: lastSync.reason,
+    length: lastSync.length,
+    injected: lastSync.injected,
+    seq: lastSync.seq,
+    at: lastSync.at,
+    /* 0.6.2: which host behaviour was detected, the seq the host wrote our
+     * message at, and the last retirement batch. */
+    mode: messageDecisionMode,
+    admitted: lastAdmittedSeq,
+    retired: lastRetire.count,
+    retiredSeqs: lastRetire.seqs.slice(),
+    retiredAt: lastRetire.at,
+  }
+}

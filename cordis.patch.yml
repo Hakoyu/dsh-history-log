@@ -1,0 +1,45 @@
+# Turn-by-turn conversation history. The plugin appends a formatted
+# (default `[HH:mm:ss]`) summary line per record to
+# <workspace>/.historylogs/<YYYY-MM-DD>.md, creating the directory and the
+# "# 日期" title line when needed. A turn may record several lines.
+- insert:
+    - id: history-log
+      name: "@local/dsh-history-log"
+      config:
+        dir: .historylogs
+        timezone: Asia/Shanghai
+        timeFormat: HH:MM:SS  # 记录时间格式：HH/MM/SS，分隔符 : . - _ / 或空格
+        maxChars: 100         # 读取时每条显示的字数上限（写入不截断；history_read full:true 看全文）
+        readEntries: 30      # 单日 tail 默认值、多日视图总上限
+        recentEntries: 10     # 多日视图至少展示多少条
+        recentDays: 31        # 多日视图最多回看多少天
+        listLimit: 30
+        guard: true      # 拒绝疑似密码/token/隐私的摘要
+        # 子代理访问开关：false（默认）时子代理看不到这 5 个工具（注册层 when 隐藏
+        # schema 与描述，调用即 unknown tool），guarded.execute 的 ESUBAGENT 仅作
+        # 兜底且不落盘；allowSubagents: true 才恢复可见。只有严格的 true 才放行
+        # （字符串 "true" 仍按禁用处理）。主代理不受影响。
+        allowSubagents: false
+        dedupeMs: 0      # 0 = 不去重（一回合可多次记录）；>0 时跳过窗口内的重复摘要
+        # history_search：按内容检索流水。只扫最近 days 天的日期文件（显式 from 可
+        # 覆盖这个窗口），单次最多返回 limit 条（totalHits 仍是扫描范围内的真实命中
+        # 数），累计读取行数超过 maxLines 时提前停止，并在结果里标记 truncated.scan。
+        search:
+          limit: 20         # 单次返回条数上限（1–200）
+          days: 30          # 默认回看天数（1–3650）；更早的日期用 from 指定
+          maxLines: 200000  # 单次扫描行数上限（1000–2000000）
+        # 自动历史注入：把最近的多日视图渲染成 <historylogs>…</historylogs>，
+        # 在 agent/pre-step 里作为一条 user 消息返回（追加进 decision.messages，
+        # 不自己写 session），宿主在 step/start 之后按 append 落盘，所以它出现在
+        # 本轮请求的最新位置、界面也看得见。上一份由 session/event 的 step/start
+        # 触发，在一个 microtask 后写成空 developer/message（surfaceOp:replace
+        # 单节点 + sourceEventSeqs），在同一个模型步骤内退休、不占上下文。
+        # 提示词是固定英文，没有可配置的头尾/位置/顺序。默认关闭；关闭时只退休
+        # 旧块、不注入（surface 上不会留着旧内容）。旧宿主（不认 decision.messages）
+        # 自动降级到 0.6.1 的 session.append + surfaceOp:replace 路径。
+        historys:
+          enabled: false
+          entries: 10      # 至少展示多少条（同时是尾截断上限）
+          days: 7          # 最多回看多少天
+          maxChars: 4000   # 整段 <historylogs> 字符上限，超出会截断并标注
+        # workspace: ""   # 留空 = 当前会话工作目录

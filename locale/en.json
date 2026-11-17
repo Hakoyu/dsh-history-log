@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "History Log",
+    "description": "Renders the workspace .historylogs log as a <historylogs> block and returns it from agent/pre-step as one user message, so the host writes it at the newest position of the current request (surfaceOp: append, visible as a context injection in the UI); the previous block is retired inside the same model step by an empty developer node (replace, so no stale content reaches the model). The preamble is fixed English; turning the switch off, or an empty render, injects nothing but still retires the old block. Also configures the clock format, time zone and read range used by history_read, with its own settings section."
+  }
+}

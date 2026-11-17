@@ -1,15 +1,13 @@
 /**
  * dsh-history-log — turn-by-turn conversation history for a workspace.
  *
- * (a turn may append several entries; the clock format is configurable,
- * `[HH:mm:ss]` by default; under `.historylogs/<date>.md`, length-capped, no
- * secrets) now live IN this plugin:
+ * `history_add` appends one formatted summary per record and enforces the
+ * format, the length, the workspace boundary and the secret guard; its tool
+ * description carries the logging rule (at least once per user turn, and again
+ * for each extra event — subagents do not get the tools by default).
  *
- *   - the `history_add` tool enforces the format, the length, the workspace
- *     boundary and refuses secret-looking text;
- *   - a runtime-context contribution tells the main agent to log at least once
- *     per user turn and to call it again for each extra event (subagents do not
- *     get it).
+ * A turn may append several entries; the clock format is configurable
+ * (`[HH:mm:ss]` by default); entries are length-capped on read.
  *
  * Files keep this shape:
  *
@@ -49,10 +47,10 @@ export const inject = ['tools', 'workingDirectory']
 
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 const FILE_RE = /^(\d{4}-\d{2}-\d{2})\.md$/
-/* Read lines produced with any earlier/configured clock layout, and hand-edited
+/* Read lines produced with any configured clock layout, and hand-edited
  * ones too: 1-2 digit hour, 1-2 digit minute/second, `: . - _`/space separators,
  * and any amount of whitespace (including none) after the closing bracket. */
-const LEGACY_ENTRY_RE = /^\[(\d{1,2})[:.\-_ ](\d{1,2})(?:[:.\-_ ](\d{1,2}))?\]\s*(.+)$/
+const OLD_ENTRY_RE = /^\[(\d{1,2})[:.\-_ ](\d{1,2})(?:[:.\-_ ](\d{1,2}))?\]\s*(.+)$/
 const CLOCK_RE = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/
 const TIME_FORMAT_RE = /^HH([:.\-_ ]+)MM(?:([:.\-_ ]+)SS)?$/i
 
@@ -77,32 +75,26 @@ const DEFAULTS = {
   searchDays: 30,
   searchMaxLines: 200000,
   guard: true,
-  /* 子代理访问开关：默认 false —— 注册层 `when` 直接把这些工具从子代理的
-   * schema 与描述里隐藏（调用即 unknown tool），`guarded.execute` 的 ESUBAGENT
-   * 只作旧上下文/宿主不支持 `when` 时的兜底；主代理不受影响。只有严格的 true
-   * 才放行；写坏的值（如字符串 "true"）按最安全的一侧处理，即继续禁用。 */
+  /* 子代理访问开关：默认 false 时注册层 `when` 把工具从子代理的 schema 与描述里隐藏
+   * （调用即 unknown tool），`guarded.execute` 的 ESUBAGENT 只作宿主不支持 `when`
+   * 时的兜底且不落盘；只有严格的 true 才放行，写坏的值（如字符串 "true"）按禁用处理。 */
   allowSubagents: false,
-  dedupeMs: 0,
   /* automatic `<historylogs>` injection — one plugin-authored user message per
-   * user turn, returned from the first `agent/pre-step` of that turn as an entry
-   * of `decision.messages`; the host writes it at the newest position of that
-   * step's request (`surfaceOp: 'append'`), which is also what makes it visible
-   * in the Chat UI. The previous turn's block is then retired inside the same
-   * step by an empty `developer/message` (`surfaceOp: replace`), so the surface
-   * keeps exactly one live block without deleting anything from the log.
-   * Off by default so an existing install keeps its exact prompt until the user
-   * opts in. `entries`/`days`/`maxChars` shape the rendered multi-day view; the
-   * prompt around it is fixed English (no user-editable header/tail). */
-  historysEnabled: false,
-  historysEntries: 10,
-  historysDays: 7,
-  historysMaxChars: 4000,
+   * user turn, returned from the first `agent/pre-step` of that turn; the
+   * previous turn's block is retired in the same step by an empty
+   * `developer/message`, so one live block stays on the surface. Off by default;
+   * `entries`/`days`/`maxChars` shape the rendered multi-day view, and the prompt
+   * around it is fixed English built by the plugin. */
+  historiesInjectionEnabled: true,
+  historiesInjectionEntries: 10,
+  historiesInjectionDays: 7,
+  historiesInjectionMaxChars: 4000,
 }
 
 /** The section name; `<historylogs>` wrapper is the payload, the name is ours. */
 const HISTORYS_OPEN = '<historylogs>'
 const HISTORYS_CLOSE = '</historylogs>'
-const HISTORYS_KEYS = ['enabled', 'entries', 'days', 'maxChars']
+const HISTORIES_INJECTION_KEYS = ['enabled', 'entries', 'days', 'maxChars']
 
 /**
  * Fixed English preamble for every injected block (mirrors mnemon's style:
@@ -233,43 +225,52 @@ function clampWarn(warnings, label, value, min, max, fallback) {
   return whole
 }
 
+/** One-shot flag: the old `historys` section notice is emitted once per process. */
+let oldSectionNoticeSent = false
+
 /**
- * `config.historylogs` — the automatic `<historylogs>` block.
+ * `config.historiesInjection` — the automatic `<historylogs>` block.
  *
  * Shape (all optional; the plugin stays byte-compatible when omitted):
  *
- *   historys:
+ *   historiesInjection:
  *     enabled: false     # 默认关闭
  *     entries: 10        # 至少展示多少条
  *     days: 7            # 最多回看多少天
  *     maxChars: 4000     # 整段字符上限
  *
- * The block is appended to the session as a plugin-authored user message from
- * an `agent/pre-step` listener (never into the system prompt); a newer block
- * replaces the previous one on the surface, and the prompt around it is fixed
- * English text.
+ * The flat `inject` / `injectMaxChars` keys are accepted as aliases and remapped
+ * with one warning instead of being ignored; a leftover `injectOrder` key only
+ * triggers that same warning.
  *
- * The flat `inject` / `injectMaxChars` keys from `FEATURE-SPEC.md` §4.5 are
- * accepted as aliases so a spec-era config keeps working; they are remapped
- * with one warning instead of being ignored. `injectOrder` has nothing left to
- * order and is only mentioned in that warning.
- * @returns {{ historysEnabled: boolean, historysEntries: number, historysDays: number, historysMaxChars: number }}
+ * The section was renamed from `historys`: a config that still carries only the
+ * old key is read as-is and gets one migration notice per process (see
+ * `oldSectionNoticeSent`). The new key always wins when both are present.
+ * @returns {{ historiesInjectionEnabled: boolean, historiesInjectionEntries: number, historiesInjectionDays: number, historiesInjectionMaxChars: number }}
  */
-function readHistorysConfig(config, warnings) {
+function readHistoriesInjection(config, warnings) {
   let source = {}
-  const raw = config.historylogs
+  let raw = config.historiesInjection
+  if (raw === undefined && config.historys !== undefined) {
+    // Compat read of the old section name: its value applies unchanged.
+    raw = config.historys
+    if (!oldSectionNoticeSent) {
+      oldSectionNoticeSent = true
+      warnings.push('history-log: historys 已改名为 historiesInjection，请更新配置（旧键本次仍生效）')
+    }
+  }
   if (raw !== undefined && raw !== null) {
     if (typeof raw !== 'object' || Array.isArray(raw)) {
       warnings.push(
-        `history-log: historys 应为对象（${HISTORYS_KEYS.join('/')}），收到 ${describeConfigValue(raw)}；` +
+        `history-log: historiesInjection 应为对象（${HISTORIES_INJECTION_KEYS.join('/')}），收到 ${describeConfigValue(raw)}；` +
         '已按默认关闭处理（不注入）',
       )
     } else {
       source = raw
-      const unknown = Object.keys(raw).filter((key) => !HISTORYS_KEYS.includes(key))
+      const unknown = Object.keys(raw).filter((key) => !HISTORIES_INJECTION_KEYS.includes(key))
       if (unknown.length > 0) {
         warnings.push(
-          `history-log: historys 下有未知配置项 ${unknown.join('、')}，已忽略；可用项：${HISTORYS_KEYS.join('/')}`,
+          `history-log: historiesInjection 下有未知配置项 ${unknown.join('、')}，已忽略；可用项：${HISTORIES_INJECTION_KEYS.join('/')}`,
         )
       }
     }
@@ -280,17 +281,17 @@ function readHistorysConfig(config, warnings) {
   ) {
     source = { enabled: config.inject, maxChars: config.injectMaxChars }
     warnings.push(
-      'history-log: inject/injectOrder/injectMaxChars 已迁移到 historys.{enabled,maxChars}，本次仍按旧键生效',
+      'history-log: inject/injectOrder/injectMaxChars 已迁移到 historiesInjection.{enabled,maxChars}，本次仍按旧键生效',
     )
   }
 
-  let enabled = DEFAULTS.historylogsEnabled
+  let enabled = DEFAULTS.historiesInjectionEnabled
   if (source.enabled !== undefined) {
     if (typeof source.enabled === 'boolean') enabled = source.enabled
     else {
       warnings.push(
-        `history-log: historys.enabled 应为 true/false（收到 ${describeConfigValue(source.enabled)}），` +
-        `已回退 ${DEFAULTS.historylogsEnabled}（不注入）`,
+        `history-log: historiesInjection.enabled 应为 true/false（收到 ${describeConfigValue(source.enabled)}），` +
+        `已回退 ${DEFAULTS.historiesInjectionEnabled}（不注入）`,
       )
     }
   }
@@ -303,18 +304,18 @@ function readHistorysConfig(config, warnings) {
     : {}
 
   return {
-    historysEnabled: enabled,
-    historysEntries: clampWarn(warnings, 'historys.entries', source.entries, 1, 200, DEFAULTS.historylogsEntries),
+    historiesInjectionEnabled: enabled,
+    historiesInjectionEntries: clampWarn(warnings, 'historiesInjection.entries', source.entries, 1, 200, DEFAULTS.historiesInjectionEntries),
     // Days is stat'ed per assembly, so keep the window small: 90 is already
     // far beyond what a prompt section should carry.
-    historysDays: clampWarn(warnings, 'historys.days', source.days, 1, 90, DEFAULTS.historylogsDays),
-    historysMaxChars: clampWarn(
+    historiesInjectionDays: clampWarn(warnings, 'historiesInjection.days', source.days, 1, 90, DEFAULTS.historiesInjectionDays),
+    historiesInjectionMaxChars: clampWarn(
       warnings,
-      'historys.maxChars',
+      'historiesInjection.maxChars',
       source.maxChars,
       200,
       20000,
-      DEFAULTS.historylogsMaxChars,
+      DEFAULTS.historiesInjectionMaxChars,
     ),
     searchLimit: clampWarn(warnings, 'search.limit', search.limit, 1, 200, DEFAULTS.searchLimit),
     searchDays: clampWarn(warnings, 'search.days', search.days, 1, 3650, DEFAULTS.searchDays),
@@ -372,8 +373,7 @@ function readConfig(config = {}) {
     // Only a strict `true` opens the door; anything else ("true", 1, ...) keeps
     // subagents blocked, i.e. a broken config fails on the safe side.
     allowSubagents: config.allowSubagents === true,
-    dedupeMs: clampInt(config.dedupeMs, 0, 3_600_000, DEFAULTS.dedupeMs),
-    ...readHistorysConfig(config, warnings),
+    ...readHistoriesInjection(config, warnings),
     warnings,
   }
 }
@@ -544,9 +544,8 @@ async function assertInside(root, target, label) {
 }
 
 /**
- * Parse one log line, accepting the configured format first and then any
- * layout written by an earlier version/config (HH:mm or HH:mm:ss with
- * `: . - _`/space separators).
+ * Parse one log line, accepting the configured format first and then any layout
+ * with 1-2 digit fields and `: . - _`/space separators (HH:mm or HH:mm:ss).
  * @returns {null | { hour: number, minute: number, second: number, seconds: number, summary: string }}
  */
 function parseEntry(settings, line) {
@@ -559,13 +558,13 @@ function parseEntry(settings, line) {
       return { hour, minute, second, seconds: hour * 3600 + minute * 60 + second, summary: custom.groups.summary }
     }
   }
-  const legacy = LEGACY_ENTRY_RE.exec(line)
-  if (!legacy) return null
-  const hour = Number(legacy[1])
-  const minute = Number(legacy[2])
-  const second = legacy[3] === undefined ? 0 : Number(legacy[3])
+  const old = OLD_ENTRY_RE.exec(line)
+  if (!old) return null
+  const hour = Number(old[1])
+  const minute = Number(old[2])
+  const second = old[3] === undefined ? 0 : Number(old[3])
   if (hour > 23 || minute > 59 || second > 59) return null
-  return { hour, minute, second, seconds: hour * 3600 + minute * 60 + second, summary: legacy[4] }
+  return { hour, minute, second, seconds: hour * 3600 + minute * 60 + second, summary: old[4] }
 }
 
 function countEntries(settings, content) {
@@ -584,7 +583,7 @@ function displayPath(settings, root, file) {
 /* ------------------------------------------------------------------- state */
 
 /**
- * Module-level bookkeeping (`locks`, `recent`, `stats`) is keyed by log file,
+ * Module-level bookkeeping (`locks`, `stats`) is keyed by log file,
  * so a long-lived process that touches many workspaces would grow forever.
  * Cap every cache and evict the oldest key (Map keeps insertion order, so the
  * first key is the least recently written).
@@ -665,12 +664,6 @@ async function withFileLock(file, run) {
 }
 
 /**
- * Last successful write per file: skip an identical summary repeated within
- * the dedupe window (a model calling history_add twice in one turn).
- */
-const recent = new Map()
-
-/**
  * Entry count per log file, with the byte size it was computed at. A write only
  * bumps the count when the file grew by exactly the bytes it appended, so an
  * external edit falls back to a full re-read instead of a wrong number.
@@ -689,8 +682,8 @@ function codedError(code, message) {
 /**
  * A configured workspace must already exist as a directory: a typo
  * (`workspace: "wakspace"`) must fail visibly instead of silently creating a
- * second log tree somewhere else. The tools themselves take no workspace
- * argument; an empty config follows the session directory.
+ * second log tree somewhere else. An empty config follows the session
+ * directory.
  */
 async function assertWorkspaceDir(target) {
   let info
@@ -709,7 +702,7 @@ async function assertWorkspaceDir(target) {
 /**
  * The workspace comes from the config only: a configured path (absolute, or
  * relative to the session directory) is validated; an empty config follows the
- * session directory. Tool arguments named `workspace` are not read at all.
+ * session directory.
  */
 async function workspaceRoot(ctx, settings, exec) {
   const configured = settings.workspace
@@ -769,8 +762,7 @@ function fileNotDir(dir) {
 
 /**
  * Recount after an append. With a warm cache this is one `stat` (O(1)) instead
- * of reading the whole day back; a cold or stale cache re-reads, which is what
- * the old implementation did on every single write.
+ * of reading the whole day back; a cold or stale cache re-reads the day.
  */
 async function countAfterAppend(settings, file, addedBytes, created) {
   const info = await fsp.stat(file).catch(() => null)
@@ -825,40 +817,6 @@ async function addHistory(ctx, settings, args, exec) {
       throw error
     }
     return withFileLock(file, async () => {
-      if (settings.dedupeMs > 0) {
-        // Dedupe first: a duplicate must not create a file or a heading on its own.
-        const remembered = recent.get(file)
-        if (
-          remembered !== undefined
-          && remembered.text === summary
-          && Date.now() - remembered.at <= settings.dedupeMs
-        ) {
-          let exists = true
-          try {
-            await fsp.stat(file)
-          } catch {
-            exists = false
-          }
-          if (exists) {
-            return {
-              ok: true,
-              duplicate: true,
-              workspace: root,
-              path: file,
-              relativePath: displayPath(settings, root, file),
-              date,
-              time: clock,
-              line: remembered.line,
-              created: false,
-              entries: remembered.entries ?? stats.get(file)?.entries ?? 0,
-              truncated: false,
-              truncatedBy: { text: false },
-            }
-          }
-          recent.delete(file)
-          stats.delete(file)
-        }
-      }
       let created = false
       try {
         await fsp.readFile(file, 'utf8')
@@ -878,15 +836,11 @@ async function addHistory(ctx, settings, args, exec) {
       const addedBytes = Buffer.byteLength(appended, 'utf8')
       await fsp.appendFile(file, appended, 'utf8')
       const entries = await countAfterAppend(settings, file, addedBytes, created)
-      if (settings.dedupeMs > 0) {
-        setBounded(recent, file, { text: summary, at: Date.now(), line, entries })
-      }
       // This process just wrote a line: never let the prompt show the view it
       // cached one assembly ago. Other processes are caught by the signature.
       blockCache.clear()
       return {
         ok: true,
-        duplicate: false,
         workspace: root,
         path: file,
         relativePath: displayPath(settings, root, file),
@@ -961,8 +915,8 @@ function shapeRecentView(settings, { root, dir, today, dates, days, walked, tota
     entries: shownEntries,
     total,
     tail: tailBudget,
-    // `truncated` stays a boolean (rows || days) for callers written against
-    // the old shape; `truncatedBy` says which of the two actually happened.
+    // `truncated` stays a boolean (rows || days) so an existing caller keeps
+    // working; `truncatedBy` says which of the two actually happened.
     truncated: truncatedBy.rows || truncatedBy.days,
     truncatedBy,
     daysShown: shown.length,
@@ -1024,8 +978,6 @@ async function recentHistory(ctx, settings, args, exec) {
   }
 
   days.reverse() // oldest -> newest
-  // `tail` behaves the same here as in a single-day read: at most that many
-  // entries, taken from the newest end, across day boundaries.
   const askedTail = Number(args.tail)
   const tailBudget = Number.isFinite(askedTail)
     ? Math.min(1000, Math.max(1, Math.trunc(askedTail)))
@@ -1431,8 +1383,8 @@ async function statusHistory(ctx, settings, args, exec) {
  * session header, so the second half is not redundant — hence the same max here.
  * An unreadable value counts as "subagent": failing closed keeps internal turns
  * out of the log. The `agent/pre-step` payload carries a full agent, so both
- * halves apply; `historys` injection is skipped for subagents for the same
- * reason (a child session gets no `<historylogs>` block).
+ * halves apply; `historiesInjection` injection is skipped for subagents for the
+ * same reason (a child session gets no `<historylogs>` block).
  */
 function subagentDepth(agent) {
   if (agent === null || agent === undefined) return 0
@@ -1487,19 +1439,15 @@ function subagentDenied(toolName) {
 /* ---------------------------------------------------- automatic `<historylogs>` */
 
 /**
- * The block is built from synchronous filesystem reads (`readFileSync`,
- * `readdirSync`) and cached here: `agent/pre-step` must finish the session
- * append before the host builds the request, and a synchronous build keeps the
- * listener allocation-light and free of extra awaits.
+ * The block is built from synchronous filesystem reads and cached here:
+ * `agent/pre-step` must finish before the host builds the request, so the build
+ * stays allocation-light and free of extra awaits.
  *
- * Cache correctness: the key names the workspace, the log dir, today, the
- * visible window and the cap; the value carries a *signature* of the window —
- * readdir listing plus `size:mtimeMs` of every candidate day file. A signature
- * mismatch re-reads the days; `history_add` additionally clears the cache, so
- * this process never shows its own stale write. A different process writing the
- * same second-sized line is the only theoretical miss (mtime resolution); the
- * next pre-step past that millisecond sees it. No TTL is involved: unchanged
- * files are never re-read, changed files are read immediately.
+ * Cache key: workspace + log dir + today + window + cap. The cached value
+ * carries a *signature* (readdir listing + `size:mtimeMs` per candidate day
+ * file); a mismatch re-reads the days, `history_add` clears the cache so this
+ * process never shows its own stale write, and no TTL is involved — unchanged
+ * files are never re-read, changed ones are read immediately.
  */
 const blockCache = new Map()
 const warnedOnce = new Set()
@@ -1508,15 +1456,14 @@ const warnedOnce = new Set()
  * Diagnostics for `test/probe-*.mjs` and for the log line: what the last
  * injection pass did. `reason` is one of
  *
- *   - the message-decision path (0.6.2): `injected` (a block rode
- *     `decision.messages` into this step) | `retired-only` (nothing to inject,
- *     old blocks are being retired) | `empty` | `disabled`;
+ *   - the message-decision path: `injected` (a block rode `decision.messages`
+ *     into this step) | `retired-only` (nothing to inject, old blocks are being
+ *     retired) | `empty` | `disabled`;
  *   - shared: `same-turn` | `subagent` | `unavailable` | `error`;
- *   - the legacy session-append path (0.6.1 fallback): `appended` |
- *     `unchanged` | `kept` | `no-system-head`.
+ *   - the append path: `appended` | `unchanged` | `kept` | `no-system-head`.
  *
- * `injected`/`seq` hold the sequence numbers relevant to that pass (legacy
- * appends); `at` is the wall clock of the pass.
+ * `injected`/`seq` hold the sequence numbers relevant to that pass; `at` is the
+ * wall clock of the pass.
  */
 const lastSync = { at: 0, reason: 'never', length: 0, injected: null, seq: null }
 
@@ -1551,9 +1498,10 @@ const injectionTurnStateRegistry = typeof FinalizationRegistry === 'function'
  *   - `unknown` until the first pass proves one way or the other;
  *   - `messages` — the host honours `PreStepDecision.messages` and writes them
  *     as `user/message` (`surfaceOp: 'append'`) right after `step/start`;
- *   - `legacy` — it does not (no `messages` on the payload/decision, or the
- *     message never reaches the log). The 0.6.1 path then takes over:
- *     `session.append` + `surfaceOp: replace`, `hasSystemHead` guard included.
+ *   - `append` (the fallback mode) — it does not (no `messages` on the
+ *     payload/decision, or the message never reaches the log), so the append
+ *     path takes over: `session.append` + `surfaceOp: replace`, with the
+ *     `hasSystemHead` guard.
  *
  * Module scope for the same reason as `injectionTurnState`: a re-applied
  * instance (config edit) must agree about the host it runs on.
@@ -1573,9 +1521,9 @@ let messageDecisionMode = 'unknown'
 const pendingBySession = new WeakMap()
 
 /**
- * Open turn/step per Session, maintained incrementally from `session/event`
- * (§7.5 of FINDINGS-timing). The host requires step-scoped events to match an
- * open `(turn, step)` exactly, so retirement reads it instead of guessing.
+ * Open turn/step per Session, maintained incrementally from `session/event`.
+ * The host requires step-scoped events to match an open `(turn, step)` exactly,
+ * so retirement reads it instead of guessing.
  */
 const openBySession = new WeakMap()
 
@@ -1625,10 +1573,11 @@ function realInside(root, target) {
 }
 
 /**
- * Synchronous workspace root. `ctx.workingDirectory.get(session)` reads the
- * committed projection (no await), which is what the host offers at this point;
- * an explicitly configured `workspace` is validated here so a missing directory
- * (the `EWORKSPACE` case) simply skips the section.
+ * Synchronous workspace root: `ctx.workingDirectory.get(session)` reads the
+ * committed projection (no await), which is what the host offers at this point.
+ * Falls back to `DSH_WORKSPACE` and then the process directory while the
+ * projection is not committed yet. A configured `workspace` is applied by
+ * `syncWorkspaceRoot`, which validates it and can skip the section.
  */
 function committedRoot(ctx, agent) {
   try {
@@ -1669,7 +1618,7 @@ function sanitizeHistoryBody(body) {
     .replace(/<!--/g, '&lt;!--')
 }
 
-/** One day's rows, or `null` when that day has no file (normal, not an error). */
+/** One day's rows, or `null` when the file is missing or unreadable (normal, not an error). */
 function readDayRowsSync(settings, file) {
   let content
   try {
@@ -1700,8 +1649,8 @@ function wrapHistoryBlock(body, cap, view) {
 /**
  * Build the section payload for one assembly. Mirrors `recentHistory`'s walk
  * (same stop conditions, same `shapeRecentView` + `paintRead`), so with
- * `historys.entries`/`days` equal to `readEntries`/`recentEntries` the body is
- * byte-identical to `history_read`'s rendered multi-day view.
+ * `historiesInjection.entries`/`days` equal to `readEntries`/`recentEntries` the
+ * body is byte-identical to `history_read`'s rendered multi-day view.
  */
 function historyBlockSync(ctx, settings, agent, warn) {
   const root = syncWorkspaceRoot(ctx, settings, agent, warn)
@@ -1739,12 +1688,12 @@ function historyBlockSync(ctx, settings, agent, warn) {
     root,
     dir,
     today.date,
-    settings.historylogsEntries,
-    settings.historylogsDays,
-    settings.historylogsMaxChars,
+    settings.historiesInjectionEntries,
+    settings.historiesInjectionDays,
+    settings.historiesInjectionMaxChars,
     settings.timeFormat.text,
   ].join('|')
-  const window = Array.from({ length: settings.historylogsDays }, (_, index) => shiftDate(today.date, -index))
+  const window = Array.from({ length: settings.historiesInjectionDays }, (_, index) => shiftDate(today.date, -index))
   const signature = [
     dates.join(','),
     ...window.map((date) => {
@@ -1764,12 +1713,12 @@ function historyBlockSync(ctx, settings, agent, warn) {
   let total = 0
   let walked = 0
   let cursor = today.date
-  for (let index = 0; index < settings.historylogsDays; index += 1) {
+  for (let index = 0; index < settings.historiesInjectionDays; index += 1) {
     const rows = readDayRowsSync(settings, logFile(settings, root, cursor)) ?? []
     days.push({ date: cursor, rows })
     walked += 1
     total += rows.length
-    if (total >= settings.historylogsEntries) break
+    if (total >= settings.historiesInjectionEntries) break
     if (earliest === null || cursor <= earliest) break
     cursor = shiftDate(cursor, -1)
   }
@@ -1783,9 +1732,9 @@ function historyBlockSync(ctx, settings, agent, warn) {
     days,
     walked,
     total,
-    tailBudget: settings.historylogsEntries,
+    tailBudget: settings.historiesInjectionEntries,
   })
-  const text = wrapHistoryBlock(paintRead(view)[0]?.text ?? '', settings.historylogsMaxChars, view)
+  const text = wrapHistoryBlock(paintRead(view)[0]?.text ?? '', settings.historiesInjectionMaxChars, view)
   setBounded(blockCache, key, { signature, text })
   return text
 }
@@ -1795,8 +1744,8 @@ function historyBlockSync(ctx, settings, agent, warn) {
 /**
  * Plain text of one history-log injection event, or `null` when the event is
  * not one. Only `user/message` events whose source is ours and whose form is
- * `recall` count, so a surface node written by anything else (including the
- * old, now removed replacement form) never looks like a live block.
+ * `recall` count, so a surface node written by anything else never looks like a
+ * live block.
  * @param {object|undefined} event `session.eventAt(seq)`
  * @returns {string|null}
  */
@@ -1842,17 +1791,17 @@ function liveInjections(session) {
 }
 
 /**
- * F4 (REVIEW-02 §3): residual protected-head guard for the message-decision path.
+ * Residual protected-head guard for the message-decision path.
  *
  * The host writes `system/message` between `step/start` and the messages it
- * admits, so an injection cannot normally precede it. The one remaining way to
- * break that order is a step that commits no system message at all (a future
- * or `in-history` host variant): our message would then become surface node 0
- * and the system prompt written later would be rejected at replay
- * (`system/message requires a protected first surface head`). So inject only
- * when the surface is still empty (a fresh session — the host is about to write
- * the head) or when its **first** node already is the system prompt. Skipping
- * the injection still retires the old blocks: retirement is legal either way.
+ * admits, so an injection cannot normally precede it. The remaining way to break
+ * that order is a step that commits no system message at all: our message would
+ * then become surface node 0 and the system prompt written later would be
+ * rejected at replay (`system/message requires a protected first surface head`).
+ * So inject only when the surface is still empty (a fresh session — the host is
+ * about to write the head) or when its **first** node already is the system
+ * prompt. Skipping the injection still retires the old blocks: retirement is
+ * legal either way.
  *
  * Unlike `hasSystemHead` this looks at node 0 only, which is exactly what the
  * host's rule constrains.
@@ -1873,12 +1822,10 @@ function surfaceHeadOk(session) {
 /**
  * Whether the surface already carries the host's protected system head.
  *
- * **Legacy path only** (0.6.2): the message-decision path does not need it,
- * because the host writes `system/message` between `step/start` and the
- * messages it admits (FINDINGS-timing §2.2, 302/302 sessions start their
- * surface with that node). Kept for `syncBlock`, where a `session.append` from
- * `agent/pre-step` can still land in front of the head and make the log
- * unloadable.
+ * The message-decision path does not need it, because the host writes
+ * `system/message` between `step/start` and the messages it admits. Kept for
+ * `syncBlock`, where a `session.append` from `agent/pre-step` can still land in
+ * front of the head and make the log unloadable.
  *
  * The host accepts a `system/message` only as the **first** surface node: while
  * the surface is non-empty and no protected head exists it throws
@@ -1904,7 +1851,7 @@ function hasSystemHead(session) {
   return false
 }
 
-/* -------------------- message-decision injection (0.6.2, mnemon-style) */
+/* ------------------------------------ message-decision injection */
 
 /**
  * The open turn/step this process has seen for a session.
@@ -2079,12 +2026,11 @@ function onSessionEvent(session, event, warn) {
     }
   }
 
-  // F1 (REVIEW-02 §3): an assistant event with this step's coordinates proves
-  // the step really reached the model. A step that is cancelled (Esc) or whose
-  // prepareRequest throws never gets here, so an unadmitted injection in such a
-  // step says nothing about host support. (request/header is *not* usable as a
-  // signal: the host writes it only for the first request or when the header
-  // changes — agent.ts:681-690.)
+  // An assistant event with this step's coordinates proves the step really
+  // reached the model. A step that is cancelled (Esc) or whose prepareRequest
+  // throws never gets here, so an unadmitted injection in such a step says
+  // nothing about host support. (`request/header` is *not* usable as a signal:
+  // the host writes it only for the first request or when the header changes.)
   if ((event.type === 'assistant/attempt' || event.type === 'assistant/message')
     && pending.turn === turn
     && (step === undefined || pending.step === step)) {
@@ -2109,17 +2055,17 @@ function onSessionEvent(session, event, warn) {
     // Downgrade only on positive evidence that the host ignored our message:
     // the step must have reached the model (an assistant event exists), must
     // not have been cancelled, and must not have admitted the injection. A
-    // cancelled step or a failed prepareRequest is not host incapability
-    // (REVIEW-02 F1), so it warns nothing and keeps the new path.
+    // cancelled step or a failed prepareRequest is not host incapability, so it
+    // warns nothing and keeps the new path.
     if (pending.injectedId !== undefined
       && pending.admitted !== true
       && pending.signal?.aborted !== true
       && pending.reachedModel === true) {
-      messageDecisionMode = 'legacy'
+      messageDecisionMode = 'append'
       warnOnce(
         warn,
         'message-decision-ignored',
-        'history-log: 宿主没有把 pre-step 返回的消息写入会话（不支持 decision.messages），已回退到 0.6.1 的会话追加模式',
+        'history-log: 不支持 decision.messages 的宿主：pre-step 返回的消息没有写入会话，已回退到会话追加（append）模式',
       )
     }
     pendingBySession.delete(session)
@@ -2135,14 +2081,14 @@ function onSessionEvent(session, event, warn) {
  * One `agent/pre-step` pass: inject the block into the step's message list and
  * plan the retirement of the blocks it supersedes.
  *
- * The two halves live on different channels on purpose. `decision.messages` can
- * only *add* a message (the host writes every entry with `surfaceOp: 'append'`,
- * in order, after `step/start`), so "clear the previous block" needs a second,
- * step-scoped event — the empty `developer/message` that `retireBlocks` writes
- * one microtask later. Both happen inside the same step, so the surface ends up
- * with exactly one live `<historylogs>` node at the newest position.
+ * `decision.messages` can only *add* a message (the host writes every entry with
+ * `surfaceOp: 'append'`, in order, after `step/start`), so "clear the previous
+ * block" needs a step-scoped event — the empty `developer/message` that
+ * `retireBlocks` writes one microtask later. Both happen inside the same step, so
+ * the surface ends up with exactly one live `<historylogs>` node at the newest
+ * position.
  *
- * Rules (mirroring the 0.6.1 list, with rule 5 dropped and 6-7 replaced):
+ * Rules:
  *
  *   1. subagent → untouched (and no plan is recorded);
  *   2. no `session.append` → one warning, nothing written (retirement needs it);
@@ -2150,23 +2096,24 @@ function onSessionEvent(session, event, warn) {
  *   4. switch off / empty render → inject nothing but still retire every old
  *      block (`retired-only`): switching injection off **clears** the surface;
  *   5. the `system/message` head is the host's business: it writes the prompt
- *      between `step/start` and `decision.messages`, so the full guard is gone
- *      — only `surfaceHeadOk()` remains (surface empty or node 0 already the
- *      system prompt; REVIEW-02 F4). The legacy path keeps `hasSystemHead`;
+ *      between `step/start` and `decision.messages`, so only `surfaceHeadOk()`
+ *      remains (surface empty or node 0 already the system prompt); the append
+ *      path keeps `hasSystemHead`;
  *   6. a new turn → append one message to `decision.messages`, never a new
  *      array and never a replacement of what `next()` returned (the turn's own
  *      user message lives there);
  *   7. the host must honour `messages` (L1/L2 probes); if it does not, warn
- *      once and run `syncBlock` — the 0.6.1 append+replace path — from then on.
+ *      once and run `syncBlock` — the append+replace path — from then on.
  *
  * Retirement idempotence: the plan is built only on the single pass per turn
  * that `injectionTurnState` lets through, and that pass runs *before*
  * `step/start`, i.e. before this turn's own message exists — so on the normal
- * path `stale` names blocks of earlier turns only. **Exception (F2,
- * REVIEW-02):** flipping `historys.enabled` mid-turn re-evaluates the pass
- * (`enabled` participates in the dedupe), and then the block injected earlier
- * in the same turn *is* in `stale` and gets retired — that is the intended
- * "switch off clears the surface" behaviour, not self-destruction.
+ * path `stale` names blocks of earlier turns only. **Exception:** flipping
+ * `historiesInjection.enabled` mid-turn re-evaluates the pass (`enabled`
+ * participates in the dedupe), and then the block injected earlier in the same
+ * turn *is* in
+ * `stale` and gets retired — that is the intended "switch off clears the
+ * surface" behaviour, not self-destruction.
  *
  * @param {object} ctx plugin context (workspace projection)
  * @param {object} settings normalized config
@@ -2188,38 +2135,38 @@ function injectBlock(ctx, settings, payload, decision, warn) {
     warnOnce(
       warn,
       'no-session-append',
-      'history-log: 当前会话不支持 session.append（宿主版本过旧），已跳过 <historylogs> 会话注入',
+      'history-log: 当前会话不支持 session.append，已跳过 <historylogs> 会话注入',
     )
     return decision
   }
 
-  const legacy = () => {
+  const appendFallback = () => {
     syncBlock(ctx, settings, agent, payload, warn)
     return decision
   }
 
-  if (messageDecisionMode === 'legacy') return legacy()
+  if (messageDecisionMode === 'append') return appendFallback()
 
   const turn = payload?.turn
   const step = payload?.step
-  // L1 (payload) + L2 (decision) probes. Both must be arrays: an old host that
-  // never learned `messages` would read `decision.messages.length` on the object
-  // we return and fail the whole turn, so the shape is decided *before* it goes
+  // L1 (payload) + L2 (decision) probes. Both must be arrays: a host that
+  // ignores `messages` would read `decision.messages.length` on the object we
+  // return and fail the whole turn, so the shape is decided *before* it goes
   // back — never by returning first and observing later.
   if (!Array.isArray(payload?.messages)
     || !Array.isArray(decision.messages)
     || typeof turn !== 'number'
     || typeof step !== 'number') {
-    messageDecisionMode = 'legacy'
+    messageDecisionMode = 'append'
     warnOnce(
       warn,
-      'legacy-host',
-      'history-log: 宿主不支持 pre-step 消息注入（decision.messages），已回退到 0.6.1 的会话追加模式',
+      'append-host',
+      'history-log: 不支持 decision.messages 的宿主，已回退到会话追加（append）模式',
     )
-    return legacy()
+    return appendFallback()
   }
 
-  const enabled = settings.historylogsEnabled === true
+  const enabled = settings.historiesInjectionEnabled === true
   const previous = injectionTurnState.get(session)
   if (previous !== undefined && previous.turn === turn && previous.enabled === enabled) {
     noteSync('same-turn', 0)
@@ -2252,7 +2199,7 @@ function injectBlock(ctx, settings, payload, decision, warn) {
   if (!block) {
     // Nothing to inject this pass — but the old blocks still have to go:
     // switching injection off clears the surface instead of keeping a stale
-    // copy around (PLAN-02 §6.1).
+    // copy around.
     noteSync(
       stale.length > 0 ? 'retired-only' : enabled ? 'empty' : 'disabled',
       0,
@@ -2262,9 +2209,9 @@ function injectBlock(ctx, settings, payload, decision, warn) {
   }
 
   if (!surfaceHeadOk(session)) {
-    // F4: node 0 of the surface is not the host's protected system head, so a
-    // user message injected now could make the log unloadable. The prepared
-    // `stale` plan still runs (retirement is legal in this state).
+    // Node 0 of the surface is not the host's protected system head, so a user
+    // message injected now could make the log unloadable. The prepared `stale`
+    // plan still runs (retirement is legal in this state).
     noteSync('no-system-head', block.length, { seq: stale.at(-1) ?? null })
     return decision
   }
@@ -2282,31 +2229,30 @@ function injectBlock(ctx, settings, payload, decision, warn) {
 }
 
 /**
- * Legacy fallback (0.6.1 behaviour): keep exactly one `<historylogs>` block on
- * the session surface with `session.append` + `surfaceOp: replace`.
+ * Append fallback: keep exactly one `<historylogs>` block on the session surface
+ * with `session.append` + `surfaceOp: replace`.
  *
- * Only reached when the host does not honour `decision.messages`
- * (`injectBlock` L1/L2 probes, or a global downgrade after the L3 probe saw the
- * message never land). Everything below still applies verbatim on that path,
- * including the `hasSystemHead` guard, because this write happens *before*
- * `step/start` and can therefore race the host's system prompt.
+ * Only reached when the host does not honour `decision.messages` (`injectBlock`
+ * L1/L2 probes, or a global downgrade after the L3 probe saw the message never
+ * land). Everything below still applies verbatim on that path, including the
+ * `hasSystemHead` guard, because this write happens *before* `step/start` and can
+ * therefore race the host's system prompt.
  *
  * Called from the global `agent/pre-step` listener after the rest of the chain
  * ran and only for `enter` decisions. The host fires that event once per model
- * step, but the block is wanted **once per user turn** (PLAN-06), so the rules
- * are:
+ * step, but the block is wanted **once per user turn**, so the rules are:
  *
  *   1. subagent (`delegationDepth`/`subagentDepth` > 0) → untouched;
- *   2. no `session.append` (old host) → one warning, no injection, never a
- *      fallback to request rewriting;
+ *   2. no `session.append` → one warning, no injection, never a fallback to
+ *      request rewriting;
  *   3. same `turn` and same `enabled` as the last pass for this session → skip
  *      (`same-turn`): the first step of the turn already served it, and later
  *      steps (including ones after `history_add`) must not write;
- *   4. `historys.enabled: false` or an empty render → **write nothing**
- *      (`disabled` / `empty`), and keep whatever block is already on the
- *      surface (`kept`): switching injection off must never touch the log
- *      again. The stale block disappears at the next pass that has content,
- *      because that append replaces it;
+ *   4. `historiesInjection.enabled: false` or an empty render → **write nothing**
+ *      (`disabled` / `empty`), and keep whatever block is already on the surface
+ *      (`kept`): switching injection off must never touch the log again. The
+ *      stale block disappears at the next pass that has content, because that
+ *      append replaces it;
  *   5. no `system/message` on the surface yet → `no-system-head`, nothing
  *      written: a user message ahead of the protected system head makes the
  *      session unloadable (see `hasSystemHead`);
@@ -2321,12 +2267,11 @@ function injectBlock(ctx, settings, payload, decision, warn) {
  *
  * This path writes **no step-scoped event**: `agent/pre-step` runs before
  * `step/start` and the host requires a `developer/message` inside an open step,
- * so a retirement attempted here is what made 0.6.0 sessions unloadable. On the
- * legacy path blocks are therefore replaced one per turn (newest first) and
- * never deleted; on the message-decision path `retireBlocks` does the clearing
- * inside the step instead. Replacing the old node *in the same append* also
- * means a throwing append cannot lose the only visible block: the old one
- * simply stays.
+ * so a retirement attempted here would reject the session at replay. Blocks are
+ * therefore replaced one per turn (newest first) and never deleted; on the
+ * message-decision path `retireBlocks` does the clearing inside the step
+ * instead. Replacing the old node *in the same append* also means a throwing
+ * append cannot lose the only visible block: the old one simply stays.
  */
 function syncBlock(ctx, settings, agent, payload, warn) {
   if (subagentDepth(agent) > 0) {
@@ -2339,7 +2284,7 @@ function syncBlock(ctx, settings, agent, payload, warn) {
     warnOnce(
       warn,
       'no-session-append',
-      'history-log: 当前会话不支持 session.append（宿主版本过旧），已跳过 <historylogs> 会话注入',
+      'history-log: 当前会话不支持 session.append，已跳过 <historylogs> 会话注入',
     )
     return
   }
@@ -2352,14 +2297,13 @@ function syncBlock(ctx, settings, agent, payload, warn) {
   // that does not pass it: skip the dedupe entirely and fall back to the older
   // render-and-compare path.
   const turn = payload?.turn
-  const enabled = settings.historylogsEnabled === true
+  const enabled = settings.historiesInjectionEnabled === true
   if (turn !== undefined) {
     const previous = injectionTurnState.get(session)
     if (previous !== undefined && previous.turn === turn && previous.enabled === enabled) {
       noteSync('same-turn', 0)
       return
     }
-    // Recorded before the work below: one attempt per turn, even when it fails.
     if (!injectionTurnState.has(session)) {
       injectionTurnStateLive += 1
       injectionTurnStateRegistry?.register(session, 0)
@@ -2368,14 +2312,14 @@ function syncBlock(ctx, settings, agent, payload, warn) {
   }
 
   const existing = liveInjections(session)
-  const block = settings.historylogsEnabled ? historyBlockSync(ctx, settings, agent, warn) : ''
+  const block = settings.historiesInjectionEnabled ? historyBlockSync(ctx, settings, agent, warn) : ''
 
   if (!block) {
     // Nothing to inject this pass, so nothing is written — a switch-off (or an
     // empty render) must never append a retirement event again. An existing
     // block stays on the surface until a later pass with content replaces it.
     noteSync(
-      existing.length > 0 ? 'kept' : settings.historylogsEnabled ? 'empty' : 'disabled',
+      existing.length > 0 ? 'kept' : settings.historiesInjectionEnabled ? 'empty' : 'disabled',
       0,
       { seq: existing.at(-1)?.seq ?? null },
     )
@@ -2400,8 +2344,8 @@ function syncBlock(ctx, settings, agent, payload, warn) {
   }
 
   if (existing.length > 1) {
-    // Leftovers of 0.6.0: only the newest block is replaced, the older ones
-    // stay on the surface untouched, and the user hears about it once.
+    // Only the newest block is replaced, the older ones stay on the surface
+    // untouched, and the user hears about it once.
     warnOnce(
       warn,
       `multi-block:${session.id ?? 'session'}`,
@@ -2443,20 +2387,22 @@ function syncBlock(ctx, settings, agent, payload, warn) {
  * `GET/POST /history-log/api` — the DSH settings panel reads the live config
  * here and writes edits back through the profile patch.
  *
- * The body is the same document `readConfig` produces (flat top-level keys plus
- * one `historys` object), so the panel never has to know plugin internals:
- * GET → edit fields → POST the whole document back.
+ * GET returns the flat document (`historiesInjection` object plus top-level
+ * keys) merged with `{ ok: true, settings }`, whose `settings` is that same
+ * document, so the
+ * panel never has to know plugin internals: GET → edit fields → POST the whole
+ * document back.
  */
 const CONFIG_ROUTE = '/history-log/api'
 const CONFIG_BODY_LIMIT = 64 * 1024
 
 function configDocument(settings) {
   return {
-    historys: {
-      enabled: settings.historylogsEnabled,
-      entries: settings.historylogsEntries,
-      days: settings.historylogsDays,
-      maxChars: settings.historylogsMaxChars,
+    historiesInjection: {
+      enabled: settings.historiesInjectionEnabled,
+      entries: settings.historiesInjectionEntries,
+      days: settings.historiesInjectionDays,
+      maxChars: settings.historiesInjectionMaxChars,
     },
     workspace: settings.workspace,
     dir: settings.dir,
@@ -2474,7 +2420,6 @@ function configDocument(settings) {
     },
     guard: settings.guard,
     allowSubagents: settings.allowSubagents,
-    dedupeMs: settings.dedupeMs,
   }
 }
 
@@ -2538,7 +2483,6 @@ function readConfigPatch(input) {
   if (Object.hasOwn(input, 'allowSubagents')) {
     patch.allowSubagents = bool(input.allowSubagents, 'allowSubagents')
   }
-  if (Object.hasOwn(input, 'dedupeMs')) patch.dedupeMs = number(input.dedupeMs, 'dedupeMs', 0, 3_600_000)
   if (Object.hasOwn(input, 'search')) {
     const raw = input.search
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -2554,21 +2498,24 @@ function readConfigPatch(input) {
     }
     patch.search = search
   }
-  if (Object.hasOwn(input, 'historys')) {
-    const raw = input.historylogs
+  if (Object.hasOwn(input, 'historiesInjection') || Object.hasOwn(input, 'historys')) {
+    // The new section name wins; the old `historys` key is accepted as input
+    // only and mapped onto the new key below, so it is never written back.
+    const raw = Object.hasOwn(input, 'historiesInjection') ? input.historiesInjection : input.historys
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error('historys 应为对象（enabled/entries/days/maxChars）')
+      throw new Error('historiesInjection 应为对象（enabled/entries/days/maxChars）')
     }
-    // `side` / `order` / `header` / `tail` were removed in 0.7.0: they land in
-    // `unknown` and are refused by name instead of being silently persisted.
-    const unknown = Object.keys(raw).filter((key) => !HISTORYS_KEYS.includes(key))
-    if (unknown.length > 0) throw new Error(`historys 下有未知配置项：${unknown.join('、')}`)
-    const historys = {}
-    if (Object.hasOwn(raw, 'enabled')) historys.enabled = bool(raw.enabled, 'historys.enabled')
-    if (Object.hasOwn(raw, 'entries')) historys.entries = number(raw.entries, 'historys.entries', 1, 200)
-    if (Object.hasOwn(raw, 'days')) historys.days = number(raw.days, 'historys.days', 1, 90)
-    if (Object.hasOwn(raw, 'maxChars')) historys.maxChars = number(raw.maxChars, 'historys.maxChars', 200, 20_000)
-    patch.historylogs = historys
+    // A `historiesInjection` object carrying `side`/`order`/`header`/`tail`
+    // lands in `unknown` and is refused by name instead of being silently
+    // persisted.
+    const unknown = Object.keys(raw).filter((key) => !HISTORIES_INJECTION_KEYS.includes(key))
+    if (unknown.length > 0) throw new Error(`historiesInjection 下有未知配置项：${unknown.join('、')}`)
+    const historiesInjection = {}
+    if (Object.hasOwn(raw, 'enabled')) historiesInjection.enabled = bool(raw.enabled, 'historiesInjection.enabled')
+    if (Object.hasOwn(raw, 'entries')) historiesInjection.entries = number(raw.entries, 'historiesInjection.entries', 1, 200)
+    if (Object.hasOwn(raw, 'days')) historiesInjection.days = number(raw.days, 'historiesInjection.days', 1, 90)
+    if (Object.hasOwn(raw, 'maxChars')) historiesInjection.maxChars = number(raw.maxChars, 'historiesInjection.maxChars', 200, 20_000)
+    patch.historiesInjection = historiesInjection
   }
   return patch
 }
@@ -2710,9 +2657,14 @@ function createConfigHandler(ctx, settings, log) {
       try {
         await editor.edit(entry, (current) => {
           const next = { ...current, ...patch }
-          // `historys`/`search` are one unit each: a partial object keeps the
-          // keys it omits instead of dropping them from the profile.
-          if (patch.historylogs) next.historylogs = { ...(current?.historylogs ?? {}), ...patch.historylogs }
+          // `historiesInjection`/`search` are one unit each: a partial object
+          // keeps the keys it omits instead of dropping them from the profile.
+          if (patch.historiesInjection) {
+            next.historiesInjection = {
+              ...(current?.historiesInjection ?? {}),
+              ...patch.historiesInjection,
+            }
+          }
           if (patch.search) next.search = { ...(current?.search ?? {}), ...patch.search }
           written = next
           return next
@@ -2735,7 +2687,7 @@ function createConfigHandler(ctx, settings, log) {
 /* ----------------------------------------------------------------- render */
 
 /**
- * Shape a thrown error as a tool result. `code` (e.g. `EWORKSPACE`) is copied
+ * Shape a thrown error as a tool result. `code` (e.g. `ENOTDIR`) is copied
  * to the top level so callers can branch on it without parsing the message.
  */
 function toFailure(error) {
@@ -2753,28 +2705,22 @@ function failure(value, label) {
 }
 
 /**
- * Truncation flags in a uniform shape. `truncated` stays a boolean (rows ||
- * days) for callers written against the old result, while `truncatedBy` says
- * which half actually got cut; both shapes are accepted here.
+ * Truncation flags in a uniform shape: `truncated` is a boolean (rows || days)
+ * and `truncatedBy` says which half actually got cut; both result shapes are
+ * accepted here.
  */
 function truncationOf(value) {
   const detail = value?.truncatedBy
-  const legacy = value?.truncated === true
+  const oldShape = value?.truncated === true
   return {
-    text: typeof detail?.text === 'boolean' ? detail.text : legacy,
-    rows: typeof detail?.rows === 'boolean' ? detail.rows : legacy,
+    text: typeof detail?.text === 'boolean' ? detail.text : oldShape,
+    rows: typeof detail?.rows === 'boolean' ? detail.rows : oldShape,
     days: detail?.days === true,
   }
 }
 
 function paintAdd(value) {
   if (value.ok === false) return failure(value, 'history_add')
-  if (value.duplicate) {
-    return [{
-      type: 'text',
-      text: `history_add · 与刚写入的摘要重复，已跳过（${value.line}）· 该文件共 ${value.entries} 条`,
-    }]
-  }
   const created = value.created ? '（新建文件）' : ''
   const cut = truncationOf(value).text ? '（超过字数上限，已截断）' : ''
   return [{
@@ -2898,8 +2844,7 @@ export function apply(ctx, config = {}) {
     {
       name: 'history_add',
       description:
-        `往当前工作区的 ${settings.dir}/<日期>.md 追加一条对话流水。每个用户回合至少调用一次，且一回合可以多次调用：一个事件一条，按发生顺序追加，不要为了「只记一次」而合并或漏记。text 写一句话摘要（中文，讲清「用户要什么 + 结果/关键结论」，尽量 ≤${settings.maxChars} 字：这是软限制，超出也会照原样写入，只是读取时默认只看前 ${settings.maxChars} 字）。时间自动按配置的 timeFormat（${settings.timeFormat.text}）写入，目录和文件不存在自动创建（新文件带 "# 日期" 标题）；换行会压成一行、重复的时间前缀会去掉。读取时每条默认只显示前 ${settings.maxChars} 字，需要全文用 history_read 的 full:true。疑似密码/token/隐私的摘要会被拒绝。补记旧日期时再传 date/time。用户说不要记录时跳过本回合。`
-        + (settings.dedupeMs > 0 ? '开启了去重窗口：短时间内重复提交相同摘要会跳过。' : ''),
+        `往当前工作区的 ${settings.dir}/<日期>.md 追加一条对话流水。每个用户回合至少调用一次，且一回合可以多次调用：一个事件一条，按发生顺序追加，不要为了「只记一次」而合并或漏记。text 写一句话摘要（中文，讲清「用户要什么 + 结果/关键结论」，尽量 ≤${settings.maxChars} 字：这是软限制，超出也会照原样写入，只是读取时默认只看前 ${settings.maxChars} 字）。时间自动按配置的 timeFormat（${settings.timeFormat.text}）写入，目录和文件不存在自动创建（新文件带 "# 日期" 标题）；换行会压成一行、重复的时间前缀会去掉。读取时每条默认只显示前 ${settings.maxChars} 字，需要全文用 history_read 的 full:true。疑似密码/token/隐私的摘要会被拒绝。补记旧日期时再传 date/time。用户说不要记录时跳过本回合。`,
       parameters: {
         type: 'object',
         properties: {
@@ -3033,19 +2978,17 @@ export function apply(ctx, config = {}) {
    * Inject / retire the `<historylogs>` block from the host's step boundary.
    *
    * `agent/pre-step` runs before every model request and its payload carries the
-   * live `agent` (host `agentEvents` fuses the subject into the payload). From
-   * 0.6.2 the listener no longer writes the block: it appends one `user` message
-   * to `next()`'s decision, so the host writes it **at the newest position of
-   * the request** (after `step/start`, in `decision.messages` order, as
-   * `surfaceOp: 'append'`) — the same mechanism mnemon's memory snapshot and the
-   * first-party time-context plugin use. `retireBlocks` then clears the older
-   * blocks inside the step. The 0.6.1 append+replace path survives as the
-   * fallback for hosts that do not honour `decision.messages` (`injectBlock`).
+   * live `agent` (host `agentEvents` fuses the subject into the payload). The
+   * listener appends one `user` message to `next()`'s decision, so the host
+   * writes it **at the newest position of the request** (after `step/start`, in
+   * `decision.messages` order, as `surfaceOp: 'append'`); `retireBlocks` then
+   * clears the older blocks inside the step. `syncBlock` keeps the append+replace
+   * path as the fallback for hosts that do not honour `decision.messages`.
    *
    * The listener is registered `global: true`: it must see every agent's step,
    * not only the plugin's own scope. It is registered even while injection is
-   * disabled: switching the block off then only retires what is on the surface
-   * (PLAN-02 §6.1), and never leaves an old block behind.
+   * disabled: switching the block off then only retires what is on the surface,
+   * and never leaves an old block behind.
    *
    * The handler runs after the rest of the chain (`next`) and only for `enter`
    * decisions: a rejected step never reaches a request, so it must not touch the
@@ -3176,7 +3119,7 @@ export function apply(ctx, config = {}) {
     ? '，<historylogs> 会话注入监听注册失败'
     : !retireRegistered
       ? '，<historylogs> 注入已开，但 session/event 监听注册失败（旧块不会退休）'
-      : settings.historylogsEnabled
+      : settings.historiesInjectionEnabled
         ? '，已开启 <historylogs> 注入（每轮在最新位置注入一份，旧块以空 developer 退休）'
         : '，未开启 <historylogs> 自动注入（只退休旧块，不注入）'
   log.info?.(
@@ -3197,7 +3140,6 @@ export function apply(ctx, config = {}) {
 export function __stateSizes() {
   return {
     locks: locks.size,
-    recent: recent.size,
     stats: stats.size,
     cap: MAX_STATE_ENTRIES,
     turnState: injectionTurnStateLive,
@@ -3220,8 +3162,8 @@ export function __historyState() {
     injected: lastSync.injected,
     seq: lastSync.seq,
     at: lastSync.at,
-    /* 0.6.2: which host behaviour was detected, the seq the host wrote our
-     * message at, and the last retirement batch. */
+    /* Which host behaviour was detected, the seq the host wrote our message at,
+     * and the last retirement batch. */
     mode: messageDecisionMode,
     admitted: lastAdmittedSeq,
     retired: lastRetire.count,

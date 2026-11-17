@@ -4,27 +4,27 @@
 // (registered through a fake host webServer) answers the real client bundle's
 // fetch calls. No browser, no DSH restart.
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { loadAppModules } from './support/app-modules.mjs'
 
 /** Plugin root, i.e. the directory that holds client.js / index.js. */
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
-/** DSH Desktop ships React and the client UI packages here; override if yours differs. */
-const APP = process.env.DSH_APP_NODE_MODULES
-  ?? 'C:/Users/HKW/AppData/Local/Programs/DSH Desktop/resources/app/node_modules'
-const appRequire = createRequire(join(APP, 'index.js'))
+// React/react-dom come from the Host app (or the repo-local harness); a missing
+// install SKIPs the probe instead of reporting a fake failure.
+const app = loadAppModules()
+if (app.reason !== undefined) {
+  console.log('SKIP probe-client-api: react/react-dom unavailable (' + app.reason + ')')
+  process.exit(0)
+}
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-const React = appRequire('react')
+const React = app.React
 
-// 本机 $DSH_HOME/WorldBook 真实存在，会让头尾被世界书接管：测试期间指向空目录。
+// 隔离 DSH_HOME：测试期间指向空目录，避免读到本机 profile 状态。
 const DSH_HOME = await mkdtemp(join(tmpdir(), 'hl-contract-home-'))
 const previousHome = process.env.DSH_HOME
 process.env.DSH_HOME = DSH_HOME
-
-const HEADER = '以下是本轮可供参考的重要信息：\n'
-const TAIL = '\n参考信息结束。\n\n以下是用户本轮发言：\n'
 
 const plugin = await import(pathToFileURL(join(ROOT, 'index.js')).href)
 
@@ -41,7 +41,7 @@ const routes = []
 const warnings = []
 const services = {}
 let profileConfig = {
-  historys: { enabled: false, order: 9000, entries: 10, days: 7, maxChars: 4000 },
+  historiesInjection: { enabled: false, entries: 10, days: 7, maxChars: 4000 },
   dir: '.historylogs',
   timezone: 'Asia/Shanghai',
   timeFormat: 'HH:MM:SS',
@@ -157,15 +157,16 @@ globalThis.fetch = async (url, init = {}) => {
 
 /* ---------------------------------------------------------------- 1. GET read */
 const read = await client.__test.httpRead()
-const document = read.document
+// httpRead() resolves to the configuration document itself (the host's
+// {ok, settings} envelope is unwrapped inside), so no unwrapping is needed here.
+const document = read
 check('GET /history-log/api returns a document', document !== null && typeof document === 'object')
-check('the document has the nested historys section', typeof document.historylogs === 'object', JSON.stringify(document.historylogs))
+check('the document has the nested historiesInjection section', typeof document.historiesInjection === 'object', JSON.stringify(document.historiesInjection))
 check('the document carries the flat fields', document.dir === '.historylogs' && document.timeFormat === 'HH:MM:SS' && document.guard === true)
 check('the document has no policy block any more', !('policy' in document), Object.keys(document).join(','))
-check('the document keeps the header/tail defaults', document.historylogs.header === HEADER && document.historylogs.tail === TAIL)
-check('historys no longer carries order', !('order' in document.historylogs), Object.keys(document.historylogs).join(','))
+check('historiesInjection carries exactly the four live keys', JSON.stringify(Object.keys(document.historiesInjection).sort()) === '["days","enabled","entries","maxChars"]', Object.keys(document.historiesInjection).join(','))
+check('historiesInjection no longer carries header/tail/order/side', ['header', 'tail', 'order', 'side'].every((key) => !(key in document.historiesInjection)), Object.keys(document.historiesInjection).join(','))
 check('the GET body envelope did not leak into the document', !('ok' in document) && !('settings' in document), Object.keys(document).join(','))
-check('the world book metadata rides beside the document', read.worldbook?.present === false, JSON.stringify(read.worldbook))
 const covered = client.__test.FIELDS.filter((field) => {
   const value = client.__test.fieldValue(document, field)
   return value !== undefined && value !== null
@@ -174,38 +175,49 @@ check('every editable field resolves out of the live document', covered.length =
 
 /* --------------------------------------------------------------- 2. POST write */
 const draft = JSON.parse(JSON.stringify(document))
-client.__test.writePath(draft, ['historys', 'enabled'], true)
-client.__test.writePath(draft, ['historys', 'header'], 'H>\n')
+client.__test.writePath(draft, ['historiesInjection', 'enabled'], true)
+client.__test.writePath(draft, ['historiesInjection', 'maxChars'], 2500)
 client.__test.writePath(draft, ['timeFormat'], 'HH:MM')
 const written = await client.__test.httpWrite(draft)
 check('POST reached the profile editor exactly once', edits === 1, String(edits))
-check('the write is reflected in the answer', written.historylogs.enabled === true && written.historylogs.header === 'H>\n', JSON.stringify(written.historylogs.header))
+check('the write is reflected in the answer', written.historiesInjection.enabled === true && written.historiesInjection.maxChars === 2500, JSON.stringify(written.historiesInjection.maxChars))
 check('the time format was persisted', written.timeFormat === 'HH:MM')
-check('untouched fields survived the merge', written.historylogs.entries === 10 && written.historylogs.tail === TAIL && written.dir === '.historylogs' && written.guard === true)
+check('untouched fields survived the merge', written.historiesInjection.entries === 10 && written.historiesInjection.days === 7 && written.dir === '.historylogs' && written.guard === true)
 check('the POST asked for JSON', String(lastRequest.init.headers['content-type']) === 'application/json')
 
 /* ------------------------------------------------------ 3. rejected writes */
 let rejection = null
 const bad = JSON.parse(JSON.stringify(document))
-client.__test.writePath(bad, ['historys', 'days'], 500)
+client.__test.writePath(bad, ['historiesInjection', 'days'], 500)
 try {
   await client.__test.httpWrite(bad)
 } catch (error) {
   rejection = error.message
 }
-check('an out-of-range days is refused with a readable reason', /historys\.days/.test(rejection ?? ''), String(rejection))
+check('an out-of-range days is refused with a readable reason', /historiesInjection\.days/.test(rejection ?? ''), String(rejection))
 check('a refused write did not touch the profile', edits === 1, String(edits))
 
-let wrapRejection = null
-const badWrap = JSON.parse(JSON.stringify(document))
-client.__test.writePath(badWrap, ['historys', 'header'], 5)
+let typeRejection = null
+const badType = JSON.parse(JSON.stringify(document))
+client.__test.writePath(badType, ['timeFormat'], 5)
 try {
-  await client.__test.httpWrite(badWrap)
+  await client.__test.httpWrite(badType)
 } catch (error) {
-  wrapRejection = error.message
+  typeRejection = error.message
 }
-check('a non-string header is refused with a readable reason', /historys\.header/.test(wrapRejection ?? ''), String(wrapRejection))
-check('the refused header write did not touch the profile', edits === 1, String(edits))
+check('a non-string timeFormat is refused with a readable reason', /timeFormat 应为字符串/.test(typeRejection ?? ''), String(typeRejection))
+check('the refused timeFormat write did not touch the profile', edits === 1, String(edits))
+
+let dirRejection = null
+const badDir = JSON.parse(JSON.stringify(document))
+client.__test.writePath(badDir, ['dir'], '   ')
+try {
+  await client.__test.httpWrite(badDir)
+} catch (error) {
+  dirRejection = error.message
+}
+check('a blank dir is refused with a readable reason', /dir 不能为空/.test(dirRejection ?? ''), String(dirRejection))
+check('the refused dir write did not touch the profile', edits === 1, String(edits))
 
 let zoneRejection = null
 const badZone = JSON.parse(JSON.stringify(document))
@@ -241,13 +253,13 @@ const ranges = Object.fromEntries(client.__test.FIELDS.map((field) => [
   field.path.join('.'),
   field.kind === 'number' ? [field.min, field.max] : field.kind,
 ]))
-check('historys.header is a text row', ranges['historys.header'] === 'text', JSON.stringify(ranges['historys.header']))
-check('historys.tail is a text row', ranges['historys.tail'] === 'text', JSON.stringify(ranges['historys.tail']))
+check('dir is a text row', ranges.dir === 'text', JSON.stringify(ranges.dir))
+check('timeFormat is a text row', ranges.timeFormat === 'text', JSON.stringify(ranges.timeFormat))
 check('maxChars range matches the Host', JSON.stringify(ranges.maxChars) === '[1,4000]', JSON.stringify(ranges.maxChars))
-check('historys.entries range matches the Host', JSON.stringify(ranges['historys.entries']) === '[1,200]', JSON.stringify(ranges['historys.entries']))
-check('historys.days range matches the Host', JSON.stringify(ranges['historys.days']) === '[1,90]', JSON.stringify(ranges['historys.days']))
-check('historys.maxChars range matches the Host', JSON.stringify(ranges['historys.maxChars']) === '[200,20000]', JSON.stringify(ranges['historys.maxChars']))
-check('the client has no order row to send', !('historys.order' in ranges), Object.keys(ranges).join(','))
+check('historiesInjection.entries range matches the Host', JSON.stringify(ranges['historiesInjection.entries']) === '[1,200]', JSON.stringify(ranges['historiesInjection.entries']))
+check('historiesInjection.days range matches the Host', JSON.stringify(ranges['historiesInjection.days']) === '[1,90]', JSON.stringify(ranges['historiesInjection.days']))
+check('historiesInjection.maxChars range matches the Host', JSON.stringify(ranges['historiesInjection.maxChars']) === '[200,20000]', JSON.stringify(ranges['historiesInjection.maxChars']))
+check('the client has no order row to send', !('historiesInjection.order' in ranges), Object.keys(ranges).join(','))
 check('the client refuses the days the Host would refuse', client.__test.validateDraft(bad, (key) => key) !== null)
 check('the client accepts the document it just read', client.__test.validateDraft(document, (key) => key) === null)
 

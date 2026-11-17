@@ -5,19 +5,32 @@
 //
 //   node test/probe-client-seat.mjs
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { loadAppModules, resolveAppModule } from './support/app-modules.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
-const APP = process.env.DSH_APP_NODE_MODULES
-  ?? 'C:/Users/HKW/AppData/Local/Programs/DSH Desktop/resources/app/node_modules'
-const appRequire = createRequire(join(APP, 'index.js'))
-const React = appRequire('react')
-const { renderToString } = appRequire('react-dom/server')
+// React/react-dom come from the Host app (or the repo-local harness); a missing
+// install SKIPs the probe instead of reporting a fake failure.
+const app = loadAppModules()
+if (app.reason !== undefined) {
+  console.log('SKIP probe-client-seat: react/react-dom unavailable (' + app.reason + ')')
+  process.exit(0)
+}
+const React = app.React
+const { renderToString } = app
 
-const SLOTS = join(APP, '@deepseek-ai/dsh-client-ui-slots/lib/index.js')
-const { SlotCore, resolveSlotLabel, standardHookPropName } = await import(new URL(`file:///${SLOTS}`).href)
+// The seat probe also needs the Host's own SlotCore. It ships with the DSH app
+// (on DSH NEXT only inside app.asar, which plain Node cannot require), so it is
+// resolved from the same app directory React came from; a miss is a SKIP, never
+// a pass.
+const slotsEntry = resolveAppModule(app, '@deepseek-ai/dsh-client-ui-slots/lib/index.js')
+  ?? resolveAppModule(app, '@deepseek-ai/dsh-client-ui-slots')
+if (slotsEntry === null) {
+  console.log('SKIP probe-client-seat: host module @deepseek-ai/dsh-client-ui-slots unavailable (' + app.origin + ')')
+  process.exit(0)
+}
+const { SlotCore, resolveSlotLabel, standardHookPropName } = await import(pathToFileURL(slotsEntry).href)
 
 const lines = []
 const check = (name, ok, detail = '') => lines.push(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`)

@@ -1,22 +1,20 @@
 /**
- * Probes for the 0.6.2 mnemon-style session injection (PLAN-02).
+ * Probes for the session injection.
  *
  *   node test/probe-session-inject.mjs
  *
  * The host admits a block through two channels, and every probe checks both:
  *
  *   1. `agent/pre-step` returns it as one extra entry of `decision.messages`
- *      (appended to what `next()` produced, never in place of it). The host
- *      writes that entry as `user/message` with `surfaceOp: 'append'` right
- *      after `step/start` (FINDINGS-timing §2), so the block sits at the newest
- *      position of the request -- and the Chat UI renders it, because only
- *      appended surface events are shown.
+ *      (appended to what `next()` produced, never in place of it); the host
+ *      writes that entry as `user/message` right after `step/start`, so the
+ *      block sits at the newest position of the request and the Chat UI renders
+ *      it;
  *   2. the matching `session/event` `step/start` queues one microtask that
- *      writes an empty `developer/message` with
- *      `surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }` +
- *      `sourceEventSeqs: [seq]`, retiring every older block *inside the open
- *      step* (a `developer/message` outside a step makes a session unloadable,
- *      which is why the retirement is not written from `agent/pre-step`).
+ *      retires every older block with an empty `developer/message` *inside the
+ *      open step* (a `developer/message` outside a step makes a session
+ *      unloadable, which is why the retirement is not written from
+ *      `agent/pre-step`).
  *
  * The fake session below mirrors the host exactly where it matters: the
  * protected `system/message` head, `append(type, data, opts)` with the
@@ -27,10 +25,10 @@
  * flushes microtasks where the host awaits, so the retirement is observed in
  * the same window the real host gives it.
  *
- * Blocks that make the plugin downgrade (legacy host / failed L3 probe) load a
- * fresh copy of `index.js` through a cache-busting query: `messageDecisionMode`
- * is module state on purpose (one process talks to one host), so those probes
- * must not leak it into the others.
+ * Blocks that make the plugin downgrade (a host that ignores messages / a failed
+ * L3 probe) load a fresh copy of `index.js` through a cache-busting query:
+ * `messageDecisionMode` is module state on purpose (one process talks to one
+ * host), so those probes must not leak it into the others.
  */
 
 import assert from 'node:assert/strict'
@@ -289,8 +287,8 @@ async function runStep(host, session, options = {}) {
   session.append('step/start', { turn, step: stepNumber })
   await flushMicrotasks()
   if (options.inStepSystem === true) {
-    // agent.ts:459-478 — the host commits its system prompt between step/start
-    // and decision.messages (data is { turn, step, message }).
+    // The host commits its system prompt between step/start and
+    // decision.messages (data is { turn, step, message }).
     session.append('system/message', {
       turn,
       step: stepNumber,
@@ -302,16 +300,16 @@ async function runStep(host, session, options = {}) {
       },
     }, { surfaceOp: 'append' })
   }
-  // REVIEW-02 F1: the step is cancelled before any message is admitted
-  // (user pressed Esc while prepareRequest was awaited). The host then throws
-  // at agent.ts:457 and commits no system/message and no user/message at all.
+  // The step is cancelled before any message is admitted (user pressed Esc while
+  // prepareRequest was awaited): the host then commits no system/message and no
+  // user/message at all.
   if (options.abortBeforeMessages === true) controller.abort()
   if (options.skipMessages !== true && options.abortBeforeMessages !== true) {
     for (const message of decision.messages ?? []) session.append('user/message', message, { surfaceOp: 'append' })
   }
   if (options.reachedModel === true) {
     // A step that really produced an assistant attempt; the L3 probe may only
-    // conclude "host ignores messages" when this exists (agent.ts:560+).
+    // conclude "host ignores messages" when this exists.
     session.append('assistant/attempt', { turn, step: stepNumber, stream: [] })
   }
   await flushMicrotasks()
@@ -366,10 +364,9 @@ function assertNoOutOfStepDeveloper(session) {
     } else if (event.type === 'developer/message') {
       assert.equal(event.data?.turn, turn, 'developer/message 必须在打开的 turn 里（seq ' + event.seq + '）')
       assert.equal(event.data?.step, step, 'developer/message 必须在打开的 step 里（seq ' + event.seq + '）')
-      // The replay validator's own rules for a v4 developer/message
-      // (worker.cjs:12120-12149): positive turn/step, developer role, non-empty
-      // id, array content, a source.kind that is not 'plugin', and no
-      // headerSeq without tool additions.
+      // The replay validator's own rules for a v4 developer/message: positive
+      // turn/step, developer role, non-empty id, array content, a source.kind
+      // that is not 'plugin', and no headerSeq without tool additions.
       assert.ok(Number(event.data.turn) >= 1 && Number(event.data.step) >= 1, 'turn/step 必须 >= 1')
       assert.equal(event.data.message?.role, 'developer', '退休消息的 role 必须是 developer')
       assert.equal(typeof event.data.message?.id, 'string', 'id 必须是非空字符串')
@@ -415,7 +412,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ------------------- 2. first turn: one message in decision.messages */
 
 {
-  const { root, tools, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-first', root)
   await call(tools, session, 'history_add', { text: '第一轮写下的记录', time: '09:01:00' })
 
@@ -462,7 +459,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ----------- 3. next() 的决策被保留：追加而不是覆盖（不丢用户输入） ---- */
 
 {
-  const { root, tools, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-keep', root)
   await call(tools, session, 'history_add', { text: '保留宿主消息', time: '09:02:00' })
   const userMessage = {
@@ -492,7 +489,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ------------- 4. same turn, many steps: one injection, no self-destruct ---- */
 
 {
-  const { root, tools, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-same-turn', root)
   await call(tools, session, 'history_add', { text: '同轮多步', time: '09:03:00' })
   await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
@@ -520,7 +517,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ------- 5. turn change: new block + empty developer retirement in-step ---- */
 
 {
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-turn-change', root)
   await call(tools, session, 'history_add', { text: '第一版内容', time: '09:04:00' })
   await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
@@ -575,7 +572,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ---------- 6. many old blocks: all retired in one step (clear them) ------ */
 
 {
-  const { root, handlers, warns } = await boot({}, { historys: { enabled: true } })
+  const { root, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-multi-block', root)
   const stale = [0, 1].map((index) => session.append('user/message', {
     id: 'old-' + index,
@@ -608,7 +605,7 @@ function assertNoOutOfStepDeveloper(session) {
   const session = fakeSession('session-toggle', root)
   try {
     const enabledHost = fakeHost(root, { session })
-    apply(enabledHost.ctx, { historys: { enabled: true } })
+    apply(enabledHost.ctx, { historiesInjection: { enabled: true } })
     await call(enabledHost.tools, session, 'history_add', { text: '同轮切换开关', time: '09:06:00' })
     await runStep(enabledHost, session, { turn: 1, stepNumber: 1 })
     const injectedSeq = live(session)[0].seq
@@ -617,7 +614,7 @@ function assertNoOutOfStepDeveloper(session) {
     // The panel writes the config and the host re-applies the plugin on the
     // same session (module-level turn state still remembers turn 1).
     const disabledHost = fakeHost(root, { session })
-    apply(disabledHost.ctx, { historys: { enabled: false } })
+    apply(disabledHost.ctx, { historiesInjection: { enabled: false } })
     const decision = await runStep(disabledHost, session, { turn: 2, stepNumber: 1 })
     assert.deepEqual(decision, { kind: 'enter', messages: [] }, '关闭开关后不注入')
     assert.equal(live(session).length, 0, '关闭开关会清空旧块（PLAN-02 §6.1）')
@@ -636,7 +633,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ------------------------ 8. empty render: retired-only, nothing new ----- */
 
 {
-  const { root, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-empty', root)
   const stale = session.append('user/message', {
     id: 'stale',
@@ -660,7 +657,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ---------------------------- 9. abort: nothing written, nothing retired -- */
 
 {
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-abort', root)
   await call(tools, session, 'history_add', { text: '取消场景', time: '09:07:00' })
   const controller = new AbortController()
@@ -697,7 +694,7 @@ function assertNoOutOfStepDeveloper(session) {
 
 {
   const plugin = await freshPlugin()
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } }, plugin)
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
   const session = fakeSession('session-late', root)
   await call(tools, session, 'history_add', { text: '晚点退休用例', time: '09:12:00' })
   session.append('user/message', {
@@ -721,65 +718,65 @@ function assertNoOutOfStepDeveloper(session) {
   ok('退休时 step 已结束：跳过并 warn，绝不在 step 外写 developer')
 }
 
-/* ---------------------------- 11. legacy host (L1): append+replace -------- */
+/* -------- 11. host that ignores decision.messages (L1): append+replace ---- */
 
 {
   const plugin = await freshPlugin()
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } }, plugin)
-  const session = fakeSession('session-legacy', root)
-  await call(tools, session, 'history_add', { text: '旧宿主用例', time: '09:08:00' })
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
+  const session = fakeSession('session-append', root)
+  await call(tools, session, 'history_add', { text: '回退用例', time: '09:08:00' })
   const decision = await preStep({ handlers }, session, { omitMessages: true })
-  assert.deepEqual(decision, { kind: 'enter', messages: [] }, '旧宿主拿到的决策形状不变（不多字段）')
+  assert.deepEqual(decision, { kind: 'enter', messages: [] }, '不支持 messages 的宿主拿到的决策形状不变（不多字段）')
   const blocks = live(session)
-  assert.equal(blocks.length, 1, '回退到 0.6.1 的 session.append 注入')
+  assert.equal(blocks.length, 1, '回退到 session.append 注入')
   assert.equal(blocks[0].surfaceOp, 'append')
   assert.equal(plugin.__historyState().reason, 'appended')
-  assert.equal(plugin.__historyState().mode, 'legacy')
-  assert.equal(warns.filter((line) => line.includes('回退到 0.6.1')).length, 1, warns.join(' | '))
+  assert.equal(plugin.__historyState().mode, 'append')
+  assert.equal(warns.filter((line) => line.includes('回退到会话追加')).length, 1, warns.join(' | '))
 
   // Second turn: the fallback stays, without a second warning.
   const before = blocks[0].seq
   await runStep({ handlers }, session, { turn: 2, stepNumber: 1 })
   const after = live(session)
-  assert.equal(after.length, 1, '老路：同一次 append 里替换旧块')
+  assert.equal(after.length, 1, 'append 路：同一次 append 里替换旧块')
   assert.deepEqual(after[0].surfaceOp, { op: 'replace', startSeq: before, endSeq: before })
-  assert.equal(warns.filter((line) => line.includes('回退到 0.6.1')).length, 1, '只告警一次')
-  assert.deepEqual(developerEvents(session), [], '老路不写 developer/message')
+  assert.equal(warns.filter((line) => line.includes('回退到会话追加')).length, 1, '只告警一次')
+  assert.deepEqual(developerEvents(session), [], 'append 路不写 developer/message')
   await rm(root, { recursive: true, force: true })
-  ok('旧宿主（payload 无 messages）：回退 append+replace，只 warn 一次，决策形状不变')
+  ok('不支持 decision.messages 的宿主（payload 无 messages）：回退 append+replace，只 warn 一次，决策形状不变')
 }
 
-/* --------------------- 12. legacy probes: decision shape / missing turn --- */
+/* --------- 12. append-path probes: decision shape / missing turn ---------- */
 
 {
   const plugin = await freshPlugin()
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } }, plugin)
-  const session = fakeSession('session-legacy-decision', root)
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
+  const session = fakeSession('session-append-decision', root)
   await call(tools, session, 'history_add', { text: '决策形状用例', time: '09:09:00' })
   const decision = await preStep({ handlers }, session, { decision: { kind: 'enter' } })
   assert.deepEqual(decision, { kind: 'enter' }, 'L2 失败时决策原样返回，不加 messages')
   assert.equal(live(session).length, 1, 'L2 失败同样回退到会话追加')
-  assert.equal(plugin.__historyState().mode, 'legacy')
+  assert.equal(plugin.__historyState().mode, 'append')
   assert.equal(warns.filter((line) => line.includes('decision.messages')).length, 1, warns.join(' | '))
   await rm(root, { recursive: true, force: true })
 
   const plugin2 = await freshPlugin()
-  const second = await boot({}, { historys: { enabled: true } }, plugin2)
-  const noTurn = fakeSession('session-legacy-turn', second.root)
+  const second = await boot({}, { historiesInjection: { enabled: true } }, plugin2)
+  const noTurn = fakeSession('session-append-turn', second.root)
   await call(second.tools, noTurn, 'history_add', { text: 'turn 缺失用例', time: '09:10:00' })
   const noTurnDecision = await preStep(second.handlers, noTurn, { omitTurn: true })
   assert.deepEqual(noTurnDecision, { kind: 'enter', messages: [] })
-  assert.equal(live(noTurn).length, 1, 'turn 缺失：按旧宿主处理，走 append')
-  assert.equal(plugin2.__historyState().mode, 'legacy')
+  assert.equal(live(noTurn).length, 1, 'turn 缺失：按不支持 messages 的宿主处理，走 append')
+  assert.equal(plugin2.__historyState().mode, 'append')
   await rm(second.root, { recursive: true, force: true })
-  ok('L2（决策无 messages）与 turn 缺失都判定为旧宿主并回退 append')
+  ok('L2（决策无 messages）与 turn 缺失都判定为不支持 messages 的宿主并回退 append')
 }
 
 /* ------------------ 13. L3 probe: host ignored decision.messages ---------- */
 
 {
   const plugin = await freshPlugin()
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } }, plugin)
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
   const session = fakeSession('session-l3', root)
   await call(tools, session, 'history_add', { text: 'L3 探针用例', time: '09:11:00' })
   // The step really reached the model (assistant/attempt) yet our message never
@@ -792,15 +789,15 @@ function assertNoOutOfStepDeveloper(session) {
   })
   assert.equal(injected(decision).length, 1, '我们仍然返回了消息')
   assert.equal(live(session).length, 0, '宿主没有落盘')
-  assert.equal(plugin.__historyState().mode, 'legacy', 'L3 探针把模式降级')
+  assert.equal(plugin.__historyState().mode, 'append', 'L3 探针把模式降级')
   assert.ok(
-    warns.some((line) => line.includes('没有把 pre-step 返回的消息写入会话')),
+    warns.some((line) => line.includes('pre-step 返回的消息没有写入会话')),
     warns.join(' | '),
   )
 
   const second = await runStep({ handlers }, session, { turn: 2, stepNumber: 1 })
   assert.deepEqual(second, { kind: 'enter', messages: [] }, '降级后不再返回消息')
-  assert.equal(live(session).length, 1, '下一轮用 0.6.1 的会话追加补上')
+  assert.equal(live(session).length, 1, '下一轮用会话追加补上')
   assert.equal(plugin.__historyState().reason, 'appended')
   await rm(root, { recursive: true, force: true })
   ok('L3（宿主没落盘注入）：降级为 append+replace，下一轮补上，只 warn 一次')
@@ -809,7 +806,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ------------------------------- 14. missing session.append: warn once --- */
 
 {
-  const { root, handlers, warns } = await boot({}, { historys: { enabled: true } })
+  const { root, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } })
   const session = { id: 'session-no-append', header: { cwd: root } }
   const decision = await preStep({ handlers }, session, {})
   assert.deepEqual(decision, { kind: 'enter', messages: [] }, '缺少 append 也必须把决策返回')
@@ -824,7 +821,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* -------------------------- 15. subagents never get a block or a plan ----- */
 
 {
-  const { root, tools, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   await call(tools, fakeSession('session-seed', root), 'history_add', { text: '子代理不该看到' })
   const child = fakeSession('session-child', root, { delegationDepth: 1 })
   await runStep({ handlers }, child)
@@ -843,7 +840,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* --------------------- 16. rejected step never touches the session -------- */
 
 {
-  const { root, tools, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-reject', root)
   await call(tools, session, 'history_add', { text: '拒绝步骤' })
   const before = session.seq
@@ -857,7 +854,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ----------------- 17. retirement failure: warn only, never cancel -------- */
 
 {
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-retire-throw', root)
   await call(tools, session, 'history_add', { text: '退休失败用例', time: '09:13:00' })
   session.append('user/message', {
@@ -891,7 +888,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ------------------------------ 18. no ctx.on: tools only, no warning ---- */
 
 {
-  const { root, handlers, warns, tools } = await boot({ on: false }, { historys: { enabled: true } })
+  const { root, handlers, warns, tools } = await boot({ on: false }, { historiesInjection: { enabled: true } })
   assert.equal(handlers.length, 0, '宿主没有 ctx.on 时静默跳过注入与退休')
   assert.deepEqual(warns, [])
   assert.equal(tools.size, 5, '五个工具照常注册')
@@ -902,7 +899,7 @@ function assertNoOutOfStepDeveloper(session) {
 /* ------------------- 19. three turns: the invariants hold together -------- */
 
 {
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-three', root)
   for (const turn of [1, 2, 3]) {
     await call(tools, session, 'history_add', { text: '第 ' + turn + ' 轮记录', time: '10:0' + turn + ':00' })
@@ -927,7 +924,7 @@ function assertNoOutOfStepDeveloper(session) {
 
 {
   const plugin = await freshPlugin()
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } }, plugin)
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
   const session = fakeSession('session-abort-before', root)
   await call(tools, session, 'history_add', { text: '第一轮流水', time: '09:20:00' })
   await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
@@ -935,7 +932,7 @@ function assertNoOutOfStepDeveloper(session) {
 
   // Round 2: pre-step returns the injection, the host commits step/start (the
   // retirement microtask runs), then the user cancels while prepareRequest is
-  // awaited — before any message is admitted (REVIEW-02 F1 / fixture B order).
+  // awaited — before any message is admitted (fixture B order).
   await call(tools, session, 'history_add', { text: '第二轮流水', time: '09:21:00' })
   const controller = new AbortController()
   const decision = await runStep({ handlers }, session, {
@@ -989,7 +986,7 @@ function assertNoOutOfStepDeveloper(session) {
 
 {
   const plugin = await freshPlugin()
-  const { root, tools, handlers, warns } = await boot({}, { historys: { enabled: true } }, plugin)
+  const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
   const session = fakeSession('session-abort-after', root)
   await call(tools, session, 'history_add', { text: '第一轮', time: '09:25:00' })
   await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
@@ -1023,10 +1020,10 @@ function assertNoOutOfStepDeveloper(session) {
   ok('F3：注入已准入后再被取消 → 不降级、表面仍恰 1 块、下一轮照常')
 }
 
-/* ------- 22. F3: the host writes system/message inside the same step ------- */
+/* -------- 22. the host writes system/message inside the same step ---------- */
 
 {
-  const { root, tools, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   // Fresh session: no protected head yet (surface empty).
   const session = fakeSession('session-in-step-system', root, { systemHead: false })
   await call(tools, session, 'history_add', { text: '同步系统头用例', time: '09:28:00' })
@@ -1047,10 +1044,10 @@ function assertNoOutOfStepDeveloper(session) {
   ok('F3：同一步内宿主随后写 system/message（表面为空起步）→ 注入仍合法且排在其后')
 }
 
-/* --------------- 23. F4: residual protected-head guard on the new path ---- */
+/* -------- 23. residual protected-head guard on the message-decision path ---- */
 
 {
-  const { root, tools, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   // A session whose surface starts with something that is *not* a system
   // message (e.g. a leftover block from a broken host): injecting here could
   // put a user message at node 0 and make the log unloadable.

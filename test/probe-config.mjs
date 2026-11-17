@@ -1,6 +1,5 @@
 /**
- * Probes for the v0.5.2 round (AUDIT.md §9): M6 config tolerance, M7 workspace
- * validation, M8 optional-service wiring.
+ * Probes for config tolerance, workspace validation and optional-service wiring.
  *
  *   node test/probe-config.mjs
  *
@@ -8,9 +7,9 @@
  * runs its callback once every named service exists, and `deliver()` provides a
  * service later, the way a host starts plugins in order.
  *
- * `<historylogs>` 不再经过 `systemPrompt`，也不再配置头尾：本文件顺带守住
- * 「宿主即便还提供 systemPrompt，本插件也一次都不碰它」，以及配置端点读写
- * `historys.enabled/entries/days/maxChars`。
+ * `<historylogs>` 不经过 `systemPrompt`，头尾也不可配：本文件顺带守住「宿主即便还
+ * 提供 systemPrompt，本插件也一次都不碰它」，以及配置端点读写
+ * `historiesInjection.enabled/entries/days/maxChars`。
  */
 
 import assert from 'node:assert/strict'
@@ -22,7 +21,7 @@ import { apply } from '../index.js'
 
 const HOST = '127.0.0.1:43129'
 
-// 本机 $DSH_HOME/WorldBook 真实存在：测试期间指向空目录，结束恢复。
+// 隔离 DSH_HOME：测试期间指向空目录，避免读到本机 profile 状态，结束恢复。
 const DSH_HOME = await mkdtemp(join(tmpdir(), 'history-config-home-'))
 const previousHome = process.env.DSH_HOME
 process.env.DSH_HOME = DSH_HOME
@@ -82,7 +81,7 @@ function fakeHost(root, options = {}) {
       }
     },
   }
-  // 旧宿主还会提供 systemPrompt：实现已不再使用它，这里只记账，断言始终为空。
+  // 宿主仍提供 systemPrompt 时也一次都不碰：这里只记账，断言始终为空。
   if (options.systemPrompt !== false) {
     ctx.systemPrompt = {
       context(definition) {
@@ -147,7 +146,7 @@ function ok(label) {
   console.log(`ok  ${label}`)
 }
 
-/* ------------------------------------------------- M6 非法 timezone / 格式 */
+/* ------------------------------------------------ 非法 timezone / 格式 */
 {
   const { root, tools, warns } = await boot({}, { timezone: 'Mars/Olympus' })
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort(), `五个工具仍应注册：${[...tools.keys()]}`)
@@ -189,7 +188,7 @@ function ok(label) {
   ok('M6 合法配置零 warning（回退分支不会误触发）')
 }
 
-/* ---------------------------------------------------------------- M7 工作区 */
+/* ---------------------------------------------------------------- 工作区 */
 {
   // 配置指向不存在的目录（相对会话根）：五个工具一致 EWORKSPACE，且不建目录。
   const missingHost = await boot({}, { workspace: 'no-such-dir' })
@@ -227,12 +226,12 @@ function ok(label) {
   ok('M7 配置 workspace 不存在/是文件时五工具一致 EWORKSPACE 且不建目录；绝对路径配置照常写')
 }
 
-/* --------------------------- M8 只依赖 tools/workingDirectory 与可选 webServer */
+/* --------------------------- 只依赖 tools/workingDirectory 与可选 webServer */
 {
   // 既没有 systemPrompt 也没有 ctx.inject：工具与监听照常，不炸、不 warn。
   const { root, tools, handlers, routes, contexts, sections, warns } = await boot(
     { systemPrompt: false, inject: false },
-    { historys: { enabled: true } },
+    { historiesInjection: { enabled: true } },
   )
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort(), '无 systemPrompt/inject 时五个工具仍要注册')
   assert.equal(handlers.filter((entry) => entry.name === 'agent/pre-step').length, 1,
@@ -251,7 +250,7 @@ function ok(label) {
 
 {
   // 宿主仍提供 systemPrompt：一次都不碰（context 与 section 都是空的）。
-  const { root, tools, contexts, sections, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, contexts, sections, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort())
   assert.equal(handlers.filter((entry) => entry.name === 'agent/pre-step').length, 1)
   assert.equal(contexts.length, 0, 'policy 已删除：不得再 systemPrompt.context')
@@ -262,7 +261,7 @@ function ok(label) {
 
 {
   // webServer 延迟就绪：只挂一个可选依赖，就绪后补注册路由。
-  const { root, tools, handlers, routes, pending, deliver } = await boot({ inject: 'defer' }, { historys: { enabled: true } })
+  const { root, tools, handlers, routes, pending, deliver } = await boot({ inject: 'defer' }, { historiesInjection: { enabled: true } })
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort())
   assert.equal(handlers.filter((entry) => entry.name === 'agent/pre-step').length, 1,
     'agent/pre-step 立即注册，不等服务')
@@ -284,7 +283,7 @@ function ok(label) {
 
 {
   // ctx.inject 签名不兼容：warn 一次，工具与监听照常。
-  const { root, tools, handlers, warns } = await boot({ inject: 'throw' }, { historys: { enabled: true } })
+  const { root, tools, handlers, warns } = await boot({ inject: 'throw' }, { historiesInjection: { enabled: true } })
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort(), 'inject 抛错也要注册工具')
   assert.equal(handlers.filter((entry) => entry.name === 'agent/pre-step').length, 1,
     'inject 抛错不影响 agent/pre-step')
@@ -294,7 +293,7 @@ function ok(label) {
   ok('M8 ctx.inject 签名不兼容：warn（含 ctx.inject 与端点路径）后继续，工具与 pre-step 监听不受影响')
 }
 
-/* --------------------- 端点：读写 historys 四键，旧键拒绝，policy 静默忽略 */
+/* --------------------- 端点：读写 historiesInjection 四键，旧键拒绝，policy 静默忽略 */
 
 function makeRequest({ method = 'GET', headers = {}, body = '' } = {}) {
   const chunks = body === '' ? [] : [Buffer.from(body, 'utf8')]
@@ -339,7 +338,7 @@ function fakeEditor(config = {}) {
 }
 
 {
-  const editor = fakeEditor({ dir: '.historylogs', historys: { enabled: true } })
+  const editor = fakeEditor({ dir: '.historylogs', historiesInjection: { enabled: true } })
   const { root, routes } = await boot({ services: { configEditor: editor } }, {})
   assert.equal(routes.length, 1, '默认应注册配置端点')
   const route = routes[0]
@@ -349,31 +348,31 @@ function fakeEditor(config = {}) {
     makeRequest({
       method: 'POST',
       headers: { host: HOST, 'content-type': 'application/json' },
-      body: JSON.stringify({ historys: { enabled: true, entries: 12, days: 5, maxChars: 2000 } }),
+      body: JSON.stringify({ historiesInjection: { enabled: true, entries: 12, days: 5, maxChars: 2000 } }),
     }),
     post,
   )
   assert.equal(post.statusCode, 200, post.raw)
-  assert.deepEqual(post.json.historylogs, { enabled: true, entries: 12, days: 5, maxChars: 2000 })
-  assert.equal(editor.entry.options.config.historylogs.entries, 12, '应落到 profile patch')
+  assert.deepEqual(post.json.historiesInjection, { enabled: true, entries: 12, days: 5, maxChars: 2000 })
+  assert.equal(editor.entry.options.config.historiesInjection.entries, 12, '应落到 profile patch')
 
   const get = makeResponse()
   await route.handler(makeRequest({ headers: { host: HOST } }), get)
   assert.equal(get.statusCode, 200)
   assert.deepEqual(
-    Object.keys(get.json.historylogs).sort(),
+    Object.keys(get.json.historiesInjection).sort(),
     ['days', 'enabled', 'entries', 'maxChars'],
-    'historys 文档只剩四个键',
+    'historiesInjection 文档只剩四个键',
   )
 
-  // 0.7.0 removed side/order/header/tail entirely: strict POST refuses them.
+  // strict POST refuses side/order/header/tail by name.
   for (const removed of ['side', 'order', 'header', 'tail']) {
     const bad = makeResponse()
     await route.handler(
       makeRequest({
         method: 'POST',
         headers: { host: HOST, 'content-type': 'application/json' },
-        body: JSON.stringify({ historys: { [removed]: 1 } }),
+        body: JSON.stringify({ historiesInjection: { [removed]: 1 } }),
       }),
       bad,
     )
@@ -386,37 +385,37 @@ function fakeEditor(config = {}) {
     makeRequest({
       method: 'POST',
       headers: { host: HOST, 'content-type': 'application/json' },
-      body: JSON.stringify({ historys: { entries: 0 } }),
+      body: JSON.stringify({ historiesInjection: { entries: 0 } }),
     }),
     badNumber,
   )
   assert.equal(badNumber.statusCode, 400, badNumber.raw)
   assert.match(badNumber.json.error, /entries/)
 
-  const legacy = makeResponse()
+  const ignored = makeResponse()
   await route.handler(
     makeRequest({
       method: 'POST',
       headers: { host: HOST, 'content-type': 'application/json' },
       body: JSON.stringify({ policy: { text: '旧的策略配置' }, dir: '.notes' }),
     }),
-    legacy,
+    ignored,
   )
-  assert.equal(legacy.statusCode, 200, legacy.raw)
-  assert.equal(legacy.json.dir, '.notes', '同一请求里的合法键照常写入')
-  assert.equal('policy' in legacy.json, false, 'policy 静默忽略且不回显')
+  assert.equal(ignored.statusCode, 200, ignored.raw)
+  assert.equal(ignored.json.dir, '.notes', '同一请求里的合法键照常写入')
+  assert.equal('policy' in ignored.json, false, 'policy 静默忽略且不回显')
   await rm(root, { recursive: true, force: true })
   ok('端点：写 enabled/entries/days/maxChars 后 GET 读回；旧 side/order/header/tail 400；policy 静默忽略')
 }
 
 {
   // 没有 configEditor 时 GET 仍可用、POST 501（设置面板要能说清原因）。
-  const { root, routes } = await boot({}, { historys: { enabled: true } })
+  const { root, routes } = await boot({}, { historiesInjection: { enabled: true } })
   const get = makeResponse()
   await routes[0].handler(makeRequest({ headers: { host: HOST } }), get)
   assert.equal(get.statusCode, 200, get.raw)
-  assert.equal(get.json.historylogs.entries, 10, '无 configEditor 时用本进程 settings')
-  assert.equal(get.json.historylogs.maxChars, 4000)
+  assert.equal(get.json.historiesInjection.entries, 10, '无 configEditor 时用本进程 settings')
+  assert.equal(get.json.historiesInjection.maxChars, 4000)
 
   const post = makeResponse()
   await routes[0].handler(
@@ -511,9 +510,9 @@ function fakeEditor(config = {}) {
 }
 
 {
-  // probe-client.mjs 要靠宿主 app/node_modules 里的 React 才跑得起来；本机该路径已失效
-  // （见 teams/TEAM-history-tool-scope/TEST.md），这里做同等目标的静态检查：新字段必须在
-  // 「流水读取」组里、布尔且 fallback:false，label/hint 也都写进了 TEXT（中文字典即键）。
+  // probe-client.mjs 要靠宿主 app/node_modules 里的 React 才跑得起来；这里做同等
+  // 目标的静态检查：新字段必须在「流水读取」组里、布尔且 fallback:false，
+  // label/hint 也都写进了 TEXT（中文字典即键）。
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
   const field = /id: 'allowSubagents',[\s\S]{0,400}?\n      \},/.exec(source)?.[0] ?? ''
   assert.notEqual(field, '', 'client.js 的 FIELDS 里应有 allowSubagents 字段')

@@ -54,7 +54,7 @@ function fakeHost(root, options = {}) {
       return undefined
     },
   }
-  // 注入改走 agent/pre-step：监听器与 session.append 是新契约的入口。
+  // 注入入口：agent/pre-step 监听器 + session.append。
   if (options.on !== false) {
     ctx.on = (name, handler, onOptions) => {
       handlers.push({ name, handler, options: onOptions })
@@ -175,12 +175,11 @@ function fakeSession(root, options = {}) {
 
 /**
  * Drive one `agent/pre-step` pass, returning the text the host would admit for
- * this step (or ''). From 0.6.2 the block is one extra entry of
- * `decision.messages` — the host writes it, the plugin no longer appends.
- * When `legacy: true` the payload models an old host (no `messages`), and the
- * fallback appends to the session surface instead.
+ * this step (or ''). The block is one extra entry of `decision.messages` — the
+ * host writes it, the plugin does not append. With `messages` omitted from the
+ * payload, the fallback appends to the session surface instead.
  */
-async function injected(handlers, session, { legacy = false } = {}) {
+async function injected(handlers, session, { noDecisionMessages = false } = {}) {
   const entry = handlers.find((item) => item.name === 'agent/pre-step')
   if (entry === undefined) return ''
   const controller = new AbortController()
@@ -195,7 +194,7 @@ async function injected(handlers, session, { legacy = false } = {}) {
       ...(session?.options === undefined ? {} : { options: session.options }),
     },
   }
-  if (legacy) delete payload.messages
+  if (noDecisionMessages) delete payload.messages
   const decision = await entry.handler(payload, async () => ({ kind: 'enter', messages: [] }))
   const message = (decision?.messages ?? [])
     .filter((candidate) => candidate?.source?.kind === 'dsh-history-log'
@@ -299,7 +298,7 @@ console.log('when: 5 tools share one predicate; main visible / subagent hidden (
 }
 console.log('when: allowSubagents:true restores subagent visibility; string "true" stays hidden')
 
-/* 0a. no tool declares a `workspace` parameter any more; status takes no args */
+/* 0a. no tool declares a `workspace` parameter; status takes no args */
 for (const tool of ['history_add', 'history_read', 'history_list', 'history_search', 'history_status']) {
   const properties = tools.get(tool).parameters?.properties ?? {}
   assert.equal(Object.hasOwn(properties, 'workspace'), false, `${tool} 不得再声明 workspace 参数`)
@@ -442,7 +441,7 @@ console.log('maxChars: 写全长、读时截断、full 取全文')
   assert.ok(value.path.startsWith(join(root, 'sub')))
 }
 
-/* 14b. an old `workspace` argument is silently ignored: the session dir wins */
+/* 14b. an extra `workspace` argument is ignored: the session directory wins */
 {
   const otherRoot = await mkdtemp(join(tmpdir(), 'history-log-ignored-'))
   value = await tools.get('history_add').execute({ text: '旧调用传参被忽略', workspace: otherRoot }, exec)
@@ -476,28 +475,15 @@ assert.equal(value.ok, false)
 assert.match(value.error.message, /疑似包含密码/)
 value = await tools.get('history_add').execute({ text: '排查 token 刷新失败的原因' }, exec)
 assert.equal(value.ok, true)
-assert.equal(value.duplicate, false)
 console.log('guard:', 'password rejected / token prose accepted')
 
 /* 17. multiple records in one turn: identical summaries both land by default */
 const before = (await tools.get('history_read').execute({ date: today, tail: 1000 }, exec)).entries
 value = await tools.get('history_add').execute({ text: '同一回合的第一次记录' }, exec)
-assert.equal(value.duplicate, false)
 value = await tools.get('history_add').execute({ text: '同一回合的第二次记录' }, exec)
-assert.equal(value.duplicate, false)
 assert.equal((await tools.get('history_read').execute({ date: today, tail: 1000 }, exec)).entries, before + 2)
+assert.equal('duplicate' in value, false, 'history_add 不再返回 duplicate 字段（去重已删除）')
 console.log('multi-record: two adds in one turn both written')
-
-/* 17b. dedupeMs is opt-in: only then is an identical immediate repeat skipped */
-const dedupeRoot = await mkdtemp(join(tmpdir(), 'history-log-dedupe-'))
-const dedupeHost = fakeHost(dedupeRoot)
-apply(dedupeHost.ctx, { dedupeMs: 60000 })
-value = await dedupeHost.tools.get('history_add').execute({ text: '重复提交的摘要' }, exec)
-assert.equal(value.duplicate, false)
-value = await dedupeHost.tools.get('history_add').execute({ text: '重复提交的摘要' }, exec)
-assert.equal(value.duplicate, true)
-assert.equal((await dedupeHost.tools.get('history_read').execute({ date: today }, exec)).entries, 1)
-console.log('dedupe: opt-in 60000ms window skipped the repeat')
 
 /* 18. an absolute dir outside the workspace is refused */
 const escape = fakeHost(root)
@@ -507,9 +493,9 @@ assert.equal(value.ok, false)
 assert.match(value.error.message, /必须在工作区内/)
 console.log('containment:', value.error.message)
 
-/* 19. switches: historys.enabled:false still registers the listener (writing nothing), guard:false accepts a secret */
+/* 19. switches: historiesInjection.enabled:false still registers the listener (writing nothing), guard:false accepts a secret */
 const off = fakeHost(root)
-apply(off.ctx, { historys: { enabled: false }, guard: false })
+apply(off.ctx, { historiesInjection: { enabled: false }, guard: false })
 assert.deepEqual(off.handlers.map((item) => item.name), ['agent/pre-step', 'session/event'],
   '关闭注入也要挂 pre-step（只诊断，不写事件）+ session/event（退休旧块）')
 assert.equal(off.contexts.length, 0)
@@ -703,7 +689,7 @@ console.log('explicit date: single-day shape kept')
 {
   const bareRoot = await mkdtemp(join(tmpdir(), 'history-log-bare-'))
   const bare = fakeHost(bareRoot, { systemPrompt: false, on: false })
-  apply(bare.ctx, { historys: { enabled: true } })
+  apply(bare.ctx, { historiesInjection: { enabled: true } })
   assert.equal(bare.tools.size, 5)
   assert.equal(bare.contexts.length, 0, 'systemPrompt 一次都不该被碰')
   assert.equal(bare.handlers.length, 0, '宿主没有 ctx.on 时静默跳过注入')
@@ -717,7 +703,7 @@ console.log('explicit date: single-day shape kept')
 {
   const promptRoot = await mkdtemp(join(tmpdir(), 'history-log-prompt-'))
   const withPrompt = fakeHost(promptRoot, {})
-  apply(withPrompt.ctx, { historys: { enabled: true } })
+  apply(withPrompt.ctx, { historiesInjection: { enabled: true } })
   assert.equal(withPrompt.tools.size, 5)
   assert.equal(withPrompt.contexts.length, 0, '即使宿主提供 systemPrompt，也不再注册上下文')
   assert.deepEqual(withPrompt.handlers.map((item) => item.name), ['agent/pre-step', 'session/event'],
@@ -733,9 +719,8 @@ console.log('explicit date: single-day shape kept')
   assert.match(text, /<historylogs>/, '主代理应收 <historylogs> 块')
   assert.match(text, /主代理应看到这条历史/)
   assert.match(text, /^HISTORY LOG \(most recent entries first/, '文本以固定英文提示词开头')
-  // 0.6.2: the message-decision path needs no system-head guard — the host
-  // writes its protected prompt between step/start and decision.messages
-  // (302/302 sessions start their surface with that node).
+  // The message-decision path needs no system-head guard — the host writes its
+  // protected prompt between step/start and decision.messages.
   assert.match(
     await injected(withPrompt.handlers, fakeSession(promptRoot, { systemHead: false })),
     /<historylogs>/,
@@ -746,18 +731,18 @@ console.log('explicit date: single-day shape kept')
     '',
     'delegationDepth:1 的子代理必须屏蔽',
   )
-  // The 0.6.1 fallback keeps the guard: an old host appends from pre-step, i.e.
-  // before step/start, and a user message ahead of the protected head makes the
-  // log unloadable. (Runs last: the downgrade is per process on purpose.)
+  // The append path keeps the guard: it appends from pre-step, i.e. before
+  // step/start, and a user message ahead of the protected head makes the log
+  // unloadable. (Runs last: the downgrade is per process on purpose.)
   assert.equal(
-    await injected(withPrompt.handlers, fakeSession(promptRoot, { systemHead: false }), { legacy: true }),
+    await injected(withPrompt.handlers, fakeSession(promptRoot, { systemHead: false }), { noDecisionMessages: true }),
     '',
-    '旧宿主降级路径仍保留 hasSystemHead 守卫',
+    '不支持 decision.messages 的宿主（append 路）仍保留 hasSystemHead 守卫',
   )
   console.log('pre-step: main agent gets one block, subagent gets none')
 }
 
-/* 31. M8: a delayed webServer still gets the config route */
+/* 31. a delayed webServer still gets the config route */
 {
   const lateRoot = await mkdtemp(join(tmpdir(), 'history-log-late-'))
   const late = fakeHost(lateRoot, { systemPrompt: false, inject: 'defer' })
@@ -779,11 +764,11 @@ console.log('explicit date: single-day shape kept')
   console.log('inject: deferred webServer attaches the config route')
 }
 
-/* 32. M8: a host whose ctx.inject throws still registers tools and the listener */
+/* 32. a host whose ctx.inject throws still registers tools and the listener */
 {
   const oddRoot = await mkdtemp(join(tmpdir(), 'history-log-odd-inject-'))
   const odd = fakeHost(oddRoot, { systemPrompt: false, inject: 'throw' })
-  apply(odd.ctx, { historys: { enabled: true } })
+  apply(odd.ctx, { historiesInjection: { enabled: true } })
   assert.equal(odd.tools.size, 5)
   assert.equal(odd.contexts.length, 0)
   assert.equal(odd.handlers.filter((item) => item.name === 'agent/pre-step').length, 1,

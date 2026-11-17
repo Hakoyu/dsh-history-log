@@ -1,12 +1,11 @@
 /**
- * Probes for the 2026-11-03/04 default changes:
+ * Probes for the current defaults:
  *
- *   1. `historys` 配置文档只剩 enabled/entries/days/maxChars（`order` 与
- *      `side`/`header`/`tail` 已删除、`policy` 已整体删除）。
+ *   1. `historiesInjection` 配置文档只有 enabled/entries/days/maxChars 四个键。
  *   2. `agent/pre-step` 监听始终注册（关闭注入时只诊断、不写事件），但没有
  *      `llm/stream` 监听。
  *   3. `readEntries` defaults to 30.
- *   4. A day whose entries were cut by the tail budget now carries
+ *   4. A day whose entries were cut by the tail budget carries
  *      `...(还有 n 条历史)` right under its date heading.
  *
  *   node test/probe-defaults.mjs
@@ -26,7 +25,7 @@ const OPEN = '<historylogs>'
 const CLOSE = '</historylogs>'
 const HOST = '127.0.0.1:43129'
 
-// 本机 $DSH_HOME/WorldBook 真实存在：测试期间指向空目录，结束恢复。
+// 隔离 DSH_HOME：测试期间指向空目录，避免读到本机 profile 状态，结束恢复。
 const DSH_HOME = await mkdtemp(join(tmpdir(), 'history-defaults-home-'))
 const previousHome = process.env.DSH_HOME
 process.env.DSH_HOME = DSH_HOME
@@ -152,7 +151,7 @@ function fakeSession(root, options = {}) {
 
 /**
  * Drive one `agent/pre-step` pass, returning the block text the host would
- * admit (or ''). From 0.6.2 the block rides `decision.messages`.
+ * admit (or ''). The block rides `decision.messages`.
  */
 async function inject(host) {
   const entry = host.handlers.find((handler) => handler.name === 'agent/pre-step')
@@ -180,7 +179,7 @@ async function inject(host) {
   return message === undefined ? '' : message.content.map((part) => part.text ?? '').join('')
 }
 
-/** 剥掉头尾与 `<historylogs>` 包装，得到与 history_read 同形的正文。 */
+/** 剥掉 `<historylogs>` 包装，得到与 history_read 同形的正文。 */
 function inner(text) {
   const start = text.indexOf(OPEN)
   const end = text.lastIndexOf(CLOSE)
@@ -236,9 +235,9 @@ function ok(message) {
   console.log(`ok  ${message}`)
 }
 
-/* ------------------------------- 1. 文档默认值：无 order/policy，头尾就位 */
+/* ------------------------- 1. 文档默认值：historiesInjection 只有四键，默认值就位 */
 {
-  const { root, tools, routes } = await boot({ historys: { enabled: true } })
+  const { root, tools, routes } = await boot({ historiesInjection: { enabled: true } })
   assert.equal(routes.length, 1, '配置端点应注册')
   const response = makeResponse()
   await routes[0].handler(makeRequest(), response)
@@ -246,21 +245,21 @@ function ok(message) {
   const document = response.json
 
   assert.deepEqual(
-    Object.keys(document.historylogs).sort(),
+    Object.keys(document.historiesInjection).sort(),
     ['days', 'enabled', 'entries', 'maxChars'],
-    'historys 文档只剩 4 个键',
+    'historiesInjection 文档只剩 4 个键',
   )
   for (const removed of ['order', 'side', 'header', 'tail']) {
-    assert.equal(removed in document.historylogs, false, `${removed} 已从文档移除`)
+    assert.equal(removed in document.historiesInjection, false, `${removed} 已从文档移除`)
   }
   assert.equal('policy' in document, false, 'policy 已整体删除')
-  assert.equal(document.historylogs.enabled, true)
-  assert.equal(document.historylogs.entries, 10)
-  assert.equal(document.historylogs.days, 7)
-  assert.equal(document.historylogs.maxChars, 4000)
+  assert.equal(document.historiesInjection.enabled, true)
+  assert.equal(document.historiesInjection.entries, 10)
+  assert.equal(document.historiesInjection.days, 7)
+  assert.equal(document.historiesInjection.maxChars, 4000)
   // GET 同时给出扁平文档与 settings 副本，二者同源。
   assert.equal(document.ok, true)
-  assert.equal(document.settings.historylogs.entries, 10)
+  assert.equal(document.settings.historiesInjection.entries, 10)
 
   const today = todayInShanghai()
   await seed(root, today, 40)
@@ -274,7 +273,7 @@ function ok(message) {
   assert.ok(text.includes('只显示最近 30 条'), text.slice(0, 160))
   assert.ok(read.content.includes('...(还有 10 条历史)'), read.content.slice(0, 400))
   await rm(root, { recursive: true, force: true })
-  ok('配置文档：historys 四键、无 order/side/header/tail/policy；readEntries=30')
+  ok('配置文档：historiesInjection 四键、无 order/side/header/tail/policy；readEntries=30')
 }
 
 /* ---------------------------------- 2. 监听注册：默认关、开启后只挂一个 */
@@ -292,7 +291,7 @@ function ok(message) {
   assert.deepEqual(off.warns, [], `默认配置不该有 warning：${off.warns.join(' | ')}`)
   await rm(off.root, { recursive: true, force: true })
 
-  const on = await boot({ historys: { enabled: true } })
+  const on = await boot({ historiesInjection: { enabled: true } })
   assert.deepEqual(on.handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event'],
     '开启后仍只有这两个监听')
   assert.equal(on.handlers[0].options?.global, true, '必须 global')
@@ -306,7 +305,7 @@ function ok(message) {
 {
   const host = await boot({
     readEntries: 20,
-    historys: { enabled: true, entries: 20, days: 7 },
+    historiesInjection: { enabled: true, entries: 20, days: 7 },
   })
   const { root, tools } = host
   const today = todayInShanghai()
@@ -337,7 +336,7 @@ function ok(message) {
 
 /* ------------- 4. 写入不截断；截断只发生在读取，full:true 拿全文 ---------- */
 {
-  const host = await boot({ maxChars: 100, historys: { enabled: true, entries: 10 } })
+  const host = await boot({ maxChars: 100, historiesInjection: { enabled: true, entries: 10 } })
   const { root, tools } = host
   const long = `${'甲'.repeat(100)}${'乙'.repeat(50)}`
   const added = await call(tools, 'history_add', { text: long })

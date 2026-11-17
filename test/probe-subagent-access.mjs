@@ -3,13 +3,13 @@
  *
  *   node test/probe-subagent-access.mjs
  *
- * 覆盖 PLAN-02 §5.1 的矩阵：5 个工具 × 主代理 / 子代理 × 默认与 `allowSubagents: true`，
- * 外加「子代理只带 options.subagentDepth」「深度不可读（fail-closed）」「exec.agent 缺失」
- * 「配置写成字符串 "true" 仍按禁用」以及拒绝时的渲染文本与磁盘零写入。
+ * 矩阵：5 个工具 × 主代理 / 子代理 × 默认与 `allowSubagents: true`，外加「子代理只带
+ * options.subagentDepth」「深度不可读（fail-closed）」「exec.agent 缺失」「配置写成
+ * 字符串 "true" 仍按禁用」以及拒绝时的渲染文本与磁盘零写入。
  *
  * 两层同源：注册层 `when`（复用 `subagentBlocked`）让宿主在子代理侧把 5 个工具从
  * schema 与描述里隐藏（未 admitted → 直接调用即 `unknown tool`）；`guarded.execute`
- * 的 ESUBAGENT 仍作兜底（旧上下文 / 宿主不支持 `when`），与插件既有失败形态一致，
+ * 的 ESUBAGENT 仍作兜底（宿主不支持 `when` 时），与插件既有失败形态一致，
  * 不抛错、不落盘。本探针额外对「agent × 配置」矩阵断言 `when` 结论与 execute 守卫
  * 结论逐项一致。
  */
@@ -242,7 +242,7 @@ function ok(label) {
   ok('默认配置：主代理（delegationDepth:0）5 个工具全部正常（写入 / 读取 / 列表 / 搜索 / 状态）')
 }
 
-/* ------------------------------- 3. allowSubagents: true：子代理恢复旧行为 */
+/* ----------------------------- 3. allowSubagents: true：子代理恢复可用 */
 {
   const host = await boot({ allowSubagents: true })
   await assertAllAllowed(host, childExec, 'allowSubagents:true + 子代理')

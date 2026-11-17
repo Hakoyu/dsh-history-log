@@ -1,25 +1,20 @@
 // dsh-history-log — Web UI half: the "历史日志" section of the DSH settings panel.
 //
-// One seat is registered:
-//   * settings.section → a section row in the settings sidebar (next to
-//     通用设置 / 模型 / 内置插件 …), whose body edits this plugin's config:
-//     the automatic `<historylogs>` injection, the clock format, and the
-//     read-back range of `history_read`.
+// One seat (`settings.section`) adds the sidebar row whose body edits this
+// plugin's config: the automatic `<historylogs>` injection, the clock format and
+// the read-back range of `history_read`.
 //
-// Two write/read channels are supported, in this order:
-//   1. the Host settings service (`configForms`, i.e. `ctx.settings.register`
-//      on the Host side) when it serves a namespace of this plugin and has
-//      already decoded it — writes go through `form.mutate(...)`, so the Host
-//      keeps ownership of validation and persistence;
-//   2. this plugin's own config endpoint `GET|POST /history-log/api`, which is
-//      the channel that also works for a namespace-free (cordis.patch.yml)
-//      install. A failed read/save is always shown in the section: nothing is
-//      swallowed.
+// Reads/writes use the Host settings service when it serves a decoded namespace
+// of this plugin (writes go through `form.mutate(...)`, so the Host keeps
+// validation and persistence), else this plugin's own `GET|POST /history-log/api`
+// — the channel that also works for a namespace-free (cordis.patch.yml) install.
+// A failed read or save is always shown, never swallowed.
 //
-// No Harness Client package is imported and no build step is involved: React is
-// the seeded `react`, controls are drawn with React.createElement, styling uses
-// only --dsw-alias-* (plus --dsw-radius-*) theme tokens, and the copy table is
-// keyed by the Chinese source text with an English overlay.
+// No build step: React is the seeded `react` plus
+// `@deepseek-ai/dsh-client-ui-primitives`, controls are drawn with
+// React.createElement, styling uses only --dsw-alias-* (plus --dsw-radius-*)
+// theme tokens, and the copy table is keyed by the Chinese source text with an
+// English overlay.
 window.__ModuleLoader__.load({
   id: '@local/dsh-history-log',
   factory(require) {
@@ -204,12 +199,12 @@ window.__ModuleLoader__.load({
 
     // One row per editable setting. `path` is resolved inside the config
     // document the Host/channel returns, so the shape stays the plugin's
-    // (`historys.*` is the nested section config; the rest is flat).
+    // (`historiesInjection.*` is the nested section config; the rest is flat).
     const FIELDS = [
       {
         id: 'enabled',
         group: 'inject',
-        path: ['historys', 'enabled'],
+        path: ['historiesInjection', 'enabled'],
         kind: 'boolean',
         fallback: false,
         label: '启用自动注入',
@@ -218,7 +213,7 @@ window.__ModuleLoader__.load({
       {
         id: 'entries',
         group: 'inject',
-        path: ['historys', 'entries'],
+        path: ['historiesInjection', 'entries'],
         kind: 'number',
         fallback: 10,
         min: 1,
@@ -229,7 +224,7 @@ window.__ModuleLoader__.load({
       {
         id: 'days',
         group: 'inject',
-        path: ['historys', 'days'],
+        path: ['historiesInjection', 'days'],
         kind: 'number',
         fallback: 7,
         min: 1,
@@ -240,7 +235,7 @@ window.__ModuleLoader__.load({
       {
         id: 'injectMaxChars',
         group: 'inject',
-        path: ['historys', 'maxChars'],
+        path: ['historiesInjection', 'maxChars'],
         kind: 'number',
         fallback: 4000,
         min: 200,
@@ -408,9 +403,9 @@ window.__ModuleLoader__.load({
     function validateDraft(document, t) {
       for (const field of FIELDS) {
         const saved = readPath(document, field.path)
-        // A document from an older Host may not carry a newer row yet: the panel
-        // paints the fallback there (see fieldValue), so validate the value the
-        // user actually sees instead of rejecting an absent key.
+        // A document may lack a row the panel knows (form not migrated yet): the
+        // panel paints the fallback there (see fieldValue), so validate the value
+        // the user actually sees instead of rejecting an absent key.
         const value = saved === undefined ? field.fallback : saved
         if (field.kind === 'number') {
           const number = Number(value)

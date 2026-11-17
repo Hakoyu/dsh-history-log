@@ -1,6 +1,6 @@
 /**
- * Fix verification for the 2026-11-02 audit (see ../AUDIT.md):
- * H1, H2, H3, M1, M2, M3, M4, M5.
+ * Fix verification: secret guard, truncation view, symlink escape, read-failure
+ * handling, rebuild race, subagent access.
  *
  *   node test/probe-fixes.mjs
  *
@@ -83,7 +83,7 @@ function ok(label) {
   console.log(`ok  ${label}`)
 }
 
-/* ------------------------------------------------------------------ H2 guard */
+/* -------------------------------------------------------- 秘密串守卫（guard） */
 {
   const { root, tools } = await boot()
   const noisy = [
@@ -108,7 +108,7 @@ function ok(label) {
   ok('H2 guard 只拦带标签/结构合法的身份证与卡号，放行订单号与 snowflake')
 }
 
-/* --------------------------------------------------------------- H1 / M4 视图 */
+/* ------------------------------------------------------------- 截断视图 / 多日 tail */
 {
   const { root, tools } = await boot({ readEntries: 20, recentEntries: 10 })
   for (let index = 1; index <= 25; index += 1) {
@@ -132,7 +132,7 @@ function ok(label) {
   ok('H1 截断保留日期标题与「（今天）」，M4 tail 在多日视图生效')
 }
 
-/* ----------------------------------------------------------------- H3 软链逃逸 */
+/* ------------------------------------------------------------------- 软链逃逸 */
 {
   const { root, tools } = await boot()
   const outside = await mkdtemp(join(tmpdir(), 'history-outside-'))
@@ -155,7 +155,7 @@ function ok(label) {
   ok('H3 junction 指向外部目录时拒绝写入，且不在外部落盘')
 }
 
-/* ------------------------------------------------------------ M2 读失败不覆盖 */
+/* --------------------------------------------------------------- 读失败不覆盖 */
 {
   const { root, tools } = await boot()
   const date = todayInShanghai()
@@ -169,35 +169,31 @@ function ok(label) {
   ok('M2 读失败（EISDIR）时报错且不覆盖，不再把任意异常当 ENOENT')
 }
 
-/* --------------------------------------------------- M1 去重与重建竞态 + M5 列表 */
+/* --------------------------------------------------------- 重建竞态 + 列表 */
 {
-  const { root, tools } = await boot({ dedupeMs: 60000 })
-  const first = await call(tools, 'history_add', { text: '去重窗口内的同一条摘要' })
+  const { root, tools } = await boot()
+  const first = await call(tools, 'history_add', { text: '重建用例的摘要' })
   assert.equal(first.ok, true)
-  assert.equal(first.duplicate, false)
-
-  const second = await call(tools, 'history_add', { text: '去重窗口内的同一条摘要' })
-  assert.equal(second.duplicate, true, '窗口内重复应被跳过')
+  assert.equal(first.created, true, '首次写入应建文件并写标题行')
 
   await unlink(join(root, '.historylogs', `${todayInShanghai()}.md`))
-  const third = await call(tools, 'history_add', { text: '去重窗口内的同一条摘要' })
-  assert.equal(third.ok, true)
-  assert.equal(third.duplicate, false, '文件已删除时不应误判为重复')
-  assert.equal(third.created, true, '重建文件时应写标题行')
+  const second = await call(tools, 'history_add', { text: '重建用例的摘要' })
+  assert.equal(second.ok, true)
+  assert.equal(second.created, true, '文件已删除时重建应写标题行')
   const content = await readFile(join(root, '.historylogs', `${todayInShanghai()}.md`), 'utf8')
-  assert.match(content, /去重窗口内的同一条摘要/)
+  assert.match(content, /重建用例的摘要/)
 
   const list = await call(tools, 'history_list', {})
   const paintedList = tools.get('history_list').output.render({}, list)
   assert.match(paintedList[0].text, /改于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}/, 'M5 应渲染修改时间')
   await rm(root, { recursive: true, force: true })
-  ok('M1 去重判定先于建文件且不吞已删除文件，M5 列表渲染修改时间')
+  ok('M1 删除文件后重建写标题行且不吞已删文件，M5 列表渲染修改时间')
 }
 
-/* ------------------------------------------------------------------ M3 子代理 */
+/* --------------------------------------------------------------------- 子代理 */
 {
   // 注入走 agent/pre-step：子代理判定只能通过会话表面观察。
-  const { root, tools, handlers } = await boot({ historys: { enabled: true } })
+  const { root, tools, handlers } = await boot({ historiesInjection: { enabled: true } })
   await call(tools, 'history_add', { text: 'M3 子代理判定用例' })
   const entry = handlers.find((candidate) => candidate.name === 'agent/pre-step')
   assert.ok(entry, '启用后应注册 agent/pre-step 监听')
@@ -246,8 +242,8 @@ function ok(label) {
   }
 
   /**
-   * 跑一步 pre-step，返回本插件追加的消息（0.6.2 起从 decision.messages 读；
-   * 旧宿主降级时再看 session 表面）。
+   * 跑一步 pre-step，返回本插件追加的消息（从 decision.messages 读；
+   * 兜底通道另看 session 表面）。
    */
   const injectOnce = async (session) => {
     const controller = new AbortController()

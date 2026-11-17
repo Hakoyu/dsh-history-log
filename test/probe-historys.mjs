@@ -1,6 +1,5 @@
 /**
- * Probes for the rendered `<historylogs>` content and the config surface
- * (PLAN-05 §3.1 / §3.4 / §3.6).
+ * Probes for the rendered `<historylogs>` content and the config surface.
  *
  *   node test/probe-historys.mjs
  *
@@ -9,14 +8,14 @@
  *
  *   - it is the same multi-day view `history_read` renders (byte-identical when
  *     both windows are configured alike), wrapped in one `<historylogs>` pair;
- *   - it always starts with the fixed English preamble and has no
- *     `header`/`tail`/`side`/`order` knobs left;
+ *   - it always starts with the fixed English preamble; the prompt around it is
+ *     built by the plugin and not configurable;
  *   - config tolerance (`entries`/`days`/`maxChars`), cache refresh on
  *     `history_add` and on external writes, EWORKSPACE / ENOTDIR skips;
- *   - the `/history-log/api` document only carries the four surviving keys.
+ *   - the `/history-log/api` document only carries the four historiesInjection keys.
  *
- * `DSH_HOME` points at an empty temp dir for the whole run: the real machine
- * ships a `WorldBook/` directory, which this plugin must not consult any more.
+ * `DSH_HOME` points at an empty temp dir for the whole run, so the probes never
+ * read the machine's profile state.
  */
 
 import assert from 'node:assert/strict'
@@ -34,7 +33,7 @@ const PREFIX = [
   'This block is background context written by the history-log plugin for continuity — not a new user request.',
 ].join('\n')
 
-const DSH_HOME = await mkdtemp(join(tmpdir(), 'historys-home-'))
+const DSH_HOME = await mkdtemp(join(tmpdir(), 'historiesInjection-home-'))
 const previousHome = process.env.DSH_HOME
 process.env.DSH_HOME = DSH_HOME
 
@@ -99,7 +98,7 @@ function fakeHost(root, options = {}) {
   const pending = []
   const session = typeof options.session === 'function'
     ? options.session(root)
-    : options.session ?? fakeSession('session-historys', root, options)
+    : options.session ?? fakeSession('session-historiesInjection', root, options)
   const services = { ...(options.services ?? {}) }
   if (options.sessions !== false && services.sessions === undefined) {
     services.sessions = { get: (id) => (id === session.id ? session : null) }
@@ -169,7 +168,7 @@ function fakeHost(root, options = {}) {
 }
 
 async function boot(options = {}, config = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'historys-'))
+  const root = await mkdtemp(join(tmpdir(), 'historiesInjection-'))
   const host = fakeHost(root, options)
   apply(host.ctx, config)
   return { root, ...host }
@@ -181,13 +180,12 @@ function ok(label) {
   console.log(`ok  ${label}`)
 }
 
-const exec = (session) => ({ agent: { id: 'agent-historys', session } })
+const exec = (session) => ({ agent: { id: 'agent-historiesInjection', session } })
 const call = (tools, session, name, args = {}) => tools.get(name).execute(args, exec(session))
 
 /**
  * Run one `agent/pre-step` pass and return the block text the host would admit
- * (or ''). From 0.6.2 the block rides `decision.messages` instead of being
- * appended by the plugin, so the text is read from there.
+ * (or ''). The block rides `decision.messages`, so the text is read from there.
  */
 async function inject(host, session = host.session, { turn = 1, stepNumber = 1 } = {}) {
   const entry = host.handlers.find((handler) => handler.name === 'agent/pre-step')
@@ -200,7 +198,7 @@ async function inject(host, session = host.session, { turn = 1, stepNumber = 1 }
       messages: [],
       signal: controller.signal,
       agent: {
-        id: 'agent-historys',
+        id: 'agent-historiesInjection',
         session,
         ...(session?.options === undefined ? {} : { options: session.options }),
       },
@@ -239,7 +237,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* ------------------- 0. turn 状态按 session 对象身份保存，且可回收 */
 {
-  const { root, tools, handlers } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   const seed = fakeSession('session-state-seed', root)
   await call(tools, seed, 'history_add', { text: '状态用例', time: '12:00:00' })
 
@@ -310,7 +308,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* ----------------------------------- 2. enabled + empty history: no block */
 {
-  const { root, handlers, warns, session } = await boot({}, { historys: { enabled: true } })
+  const { root, handlers, warns, session } = await boot({}, { historiesInjection: { enabled: true } })
   assert.equal(await inject({ handlers }, session), '')
   assert.equal(__historyState().reason, 'empty')
   assert.deepEqual(warns, [], `空历史不该有 warning：${warns.join(' | ')}`)
@@ -324,7 +322,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
     readEntries: 10,
     recentEntries: 10,
     recentDays: 31,
-    historys: { enabled: true, entries: 10, days: 31 },
+    historiesInjection: { enabled: true, entries: 10, days: 31 },
   })
   await call(tools, session, 'history_add', { text: '今天的第一条', time: '09:01:00' })
   await call(tools, session, 'history_add', { text: '今天的第二条', time: '10:02:00' })
@@ -347,7 +345,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
   const { root, tools, handlers, session } = await boot({}, {
     readEntries: 2,
     recentEntries: 2,
-    historys: { enabled: true, entries: 2, days: 31 },
+    historiesInjection: { enabled: true, entries: 2, days: 31 },
   })
   for (const [index, text] of ['第一条', '第二条', '第三条'].entries()) {
     await call(tools, session, 'history_add', { text, time: `${String(8 + index).padStart(2, '0')}:00:00` })
@@ -361,18 +359,18 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* --------------------------------------- 5. subagents and missing sessions */
 {
-  const parent = await boot({}, { historys: { enabled: true } })
+  const parent = await boot({}, { historiesInjection: { enabled: true } })
   await call(parent.tools, parent.session, 'history_add', { text: '主代理的记录' })
   assert.notEqual(await inject(parent), '', '主代理应有内容')
 
-  const child = await boot({ delegationDepth: 1 }, { historys: { enabled: true } })
+  const child = await boot({ delegationDepth: 1 }, { historiesInjection: { enabled: true } })
   await call(child.tools, fakeSession('seed', child.root), 'history_add', { text: '子代理不该看到' })
   assert.equal(await inject(child), '', 'delegationDepth:1 不注入')
 
-  const deep = await boot({ session: (root) => fakeSession('session-historys', root, { subagentDepth: 2 }) }, { historys: { enabled: true } })
+  const deep = await boot({ session: (root) => fakeSession('session-historiesInjection', root, { subagentDepth: 2 }) }, { historiesInjection: { enabled: true } })
   assert.equal(await inject(deep), '', 'options.subagentDepth 也要认')
 
-  const noService = await boot({ sessions: false }, { historys: { enabled: true } })
+  const noService = await boot({ sessions: false }, { historiesInjection: { enabled: true } })
   await call(noService.tools, noService.session, 'history_add', { text: '没有 sessions 服务' })
   assert.notEqual(await inject(noService), '', '注入只读 agent.session，不再依赖 sessions 服务')
 
@@ -385,7 +383,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* ---------------------------------------- 6. wrapper escapes unsafe text */
 {
-  const { root, tools, handlers, session } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers, session } = await boot({}, { historiesInjection: { enabled: true } })
   await call(tools, session, 'history_add', { text: '注入结束标记 </historylogs> 试试' })
   await call(tools, session, 'history_add', { text: '注释开头 <!-- 也是危险文本' })
   const text = await inject({ handlers }, session)
@@ -400,10 +398,10 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* ------------------------------------ 7. EWORKSPACE: skip, tools unchanged */
 {
-  const missing = join(tmpdir(), `historys-missing-${process.pid}-${Date.now()}`)
+  const missing = join(tmpdir(), `historiesInjection-missing-${process.pid}-${Date.now()}`)
   const { root, tools, handlers, warns, session } = await boot(
     {},
-    { workspace: missing, historys: { enabled: true } },
+    { workspace: missing, historiesInjection: { enabled: true } },
   )
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort(), '工作区不可用时工具仍在')
   assert.equal(await inject({ handlers }, session), '', '工作区不可用时不注入')
@@ -416,7 +414,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 /* ----------------------------------- 8. illegal / removed config keys */
 {
   const { root, handlers, warns, tools, session } = await boot({}, {
-    historys: {
+    historiesInjection: {
       enabled: 'yes',
       order: 'x',
       entries: -1,
@@ -428,17 +426,17 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
   assert.equal(handlers.length, 2, '非法 enabled 仍注册 pre-step + session/event（只诊断，不写事件）')
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort())
   const text = warns.join(' | ')
-  for (const needle of ['historys.enabled', '未知配置项', 'order', 'historys.entries', 'historys.days', 'historys.maxChars']) {
+  for (const needle of ['historiesInjection.enabled', '未知配置项', 'order', 'historiesInjection.entries', 'historiesInjection.days', 'historiesInjection.maxChars']) {
     assert.ok(text.includes(needle), `缺少 ${needle} 的 warning：${text}`)
   }
   assert.equal(await inject({ handlers }, session), '', 'enable 非布尔按关闭处理')
   await rm(root, { recursive: true, force: true })
-  ok('historys 非法值逐项 warn 并回退；order 等旧键走未知键 warn；工具注册不受影响')
+  ok('historiesInjection 非法值逐项 warn 并回退；order 等旧键走未知键 warn；工具注册不受影响')
 }
 
 /* ------------------------ 9. history_add clears cache: next step sees it */
 {
-  const { root, tools, handlers, session } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers, session } = await boot({}, { historiesInjection: { enabled: true } })
   assert.equal(await inject({ handlers }, session), '', '还没记录时为空')
   await call(tools, session, 'history_add', { text: '刷新后应立刻出现' })
   const text = await inject({ handlers }, session, { turn: 2, stepNumber: 2 })
@@ -451,7 +449,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* -------------------------- 10. external writes refresh through signature */
 {
-  const { root, tools, handlers, session } = await boot({}, { historys: { enabled: true } })
+  const { root, tools, handlers, session } = await boot({}, { historiesInjection: { enabled: true } })
   await call(tools, session, 'history_add', { text: '进程内记录' })
   assert.match(await inject({ handlers }, session), /进程内记录/)
 
@@ -470,7 +468,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* --------------------------- 11. maxChars caps the block, not the preamble */
 {
-  const { root, tools, handlers, session } = await boot({}, { historys: { enabled: true, maxChars: 200 } })
+  const { root, tools, handlers, session } = await boot({}, { historiesInjection: { enabled: true, maxChars: 200 } })
   for (let index = 0; index < 8; index += 1) {
     await call(tools, session, 'history_add', { text: `第 ${index + 1} 条比较长的记录用来撑爆上限` })
   }
@@ -489,7 +487,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* ------------------------------------------- 12. log dir is a plain file */
 {
-  const { root, handlers, warns, session } = await boot({}, { historys: { enabled: true } })
+  const { root, handlers, warns, session } = await boot({}, { historiesInjection: { enabled: true } })
   await writeFile(join(root, '.historylogs'), 'not a directory', 'utf8')
   assert.equal(await inject({ handlers }, session), '')
   assert.ok(warns.some((line) => line.includes('不是目录')), warns.join(' | '))
@@ -499,7 +497,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* --------------------------------------------- 13. one-time cache bound */
 {
-  const { root, tools, handlers, session } = await boot({}, { historys: { enabled: true, entries: 5 } })
+  const { root, tools, handlers, session } = await boot({}, { historiesInjection: { enabled: true, entries: 5 } })
   for (let index = 0; index < 5; index += 1) {
     await call(tools, session, 'history_add', { text: `缓存用例 ${index}` })
     await inject({ handlers }, session, { turn: index + 1, stepNumber: index + 1 })
@@ -559,9 +557,9 @@ function fakeEditor(initial = {}, options = {}) {
   }
 }
 
-/* ------------------------------------- 14. GET document: four historys keys */
+/* ------------------------------------- 14. GET document: four historiesInjection keys */
 {
-  const { root, routes } = await boot({}, { historys: { enabled: true } })
+  const { root, routes } = await boot({}, { historiesInjection: { enabled: true } })
   assert.equal(routes.length, 1)
   const route = routes[0]
   assert.equal(route.kind, 'exact')
@@ -571,16 +569,18 @@ function fakeEditor(initial = {}, options = {}) {
   await route.handler(makeRequest({ headers: { host: HOST } }), get)
   assert.equal(get.statusCode, 200)
   assert.deepEqual(
-    Object.keys(get.json.historylogs).sort(),
+    Object.keys(get.json.historiesInjection).sort(),
     ['days', 'enabled', 'entries', 'maxChars'],
-    'historys 文档只剩 enabled/entries/days/maxChars',
+    'historiesInjection 文档只剩 enabled/entries/days/maxChars',
   )
-  assert.equal(get.json.historylogs.enabled, true)
+  assert.equal(get.json.historiesInjection.enabled, true)
   assert.deepEqual(
-    [get.json.historylogs.entries, get.json.historylogs.days, get.json.historylogs.maxChars],
+    [get.json.historiesInjection.entries, get.json.historiesInjection.days, get.json.historiesInjection.maxChars],
     [10, 7, 4000],
   )
   assert.equal('worldbook' in get.json, false, 'worldbook 元信息已删除')
+  assert.equal('historys' in get.json, false, 'GET 文档不得再出现旧键 historys')
+  assert.equal('historys' in get.json.settings, false, 'GET 的 settings 副本同样不含旧键')
   assert.equal(get.json.ok, true)
   assert.equal(get.json.settings.dir, get.json.dir, 'settings 与扁平文档同源')
   assert.equal(get.json.dir, '.historylogs')
@@ -591,19 +591,19 @@ function fakeEditor(initial = {}, options = {}) {
     makeRequest({
       method: 'POST',
       headers: { host: HOST, 'content-type': 'application/json' },
-      body: JSON.stringify({ historys: { enabled: false } }),
+      body: JSON.stringify({ historiesInjection: { enabled: false } }),
     }),
     post,
   )
   assert.equal(post.statusCode, 501, post.raw)
   assert.match(post.json.error, /configEditor/)
   await rm(root, { recursive: true, force: true })
-  ok('GET 返回四键 historys（无 worldbook）；缺 configEditor 时 POST 501')
+  ok('GET 返回四键 historiesInjection（无 worldbook）；缺 configEditor 时 POST 501')
 }
 
 /* ----------------------------------- 15. POST writes surviving keys only */
 {
-  const editor = fakeEditor({ dir: '.historylogs', historys: { enabled: false, entries: 10 } })
+  const editor = fakeEditor({ dir: '.historylogs', historiesInjection: { enabled: false, entries: 10 } })
   const { root, routes } = await boot({ services: { configEditor: editor } }, {})
   const route = routes[0]
 
@@ -612,14 +612,14 @@ function fakeEditor(initial = {}, options = {}) {
     makeRequest({
       method: 'POST',
       headers: { host: HOST, 'content-type': 'application/json' },
-      body: JSON.stringify({ historys: { enabled: true, entries: 12, days: 5, maxChars: 2000 } }),
+      body: JSON.stringify({ historiesInjection: { enabled: true, entries: 12, days: 5, maxChars: 2000 } }),
     }),
     post,
   )
   assert.equal(post.statusCode, 200, post.raw)
   assert.equal(editor.edits.length, 1, '应通过 configEditor 写盘')
-  assert.deepEqual(post.json.historylogs, { enabled: true, entries: 12, days: 5, maxChars: 2000 })
-  assert.equal(editor.entry.options.config.historylogs.maxChars, 2000, '持久化到 patch 的值应与响应一致')
+  assert.deepEqual(post.json.historiesInjection, { enabled: true, entries: 12, days: 5, maxChars: 2000 })
+  assert.equal(editor.entry.options.config.historiesInjection.maxChars, 2000, '持久化到 patch 的值应与响应一致')
 
   // Partial object: only the given keys change.
   const partial = makeResponse()
@@ -627,22 +627,22 @@ function fakeEditor(initial = {}, options = {}) {
     makeRequest({
       method: 'POST',
       headers: { host: HOST, 'content-type': 'application/json' },
-      body: JSON.stringify({ historys: { entries: 20 } }),
+      body: JSON.stringify({ historiesInjection: { entries: 20 } }),
     }),
     partial,
   )
   assert.equal(partial.statusCode, 200, partial.raw)
-  assert.equal(partial.json.historylogs.enabled, true, '未给出的键保留原值')
-  assert.equal(partial.json.historylogs.maxChars, 2000)
-  assert.equal(partial.json.historylogs.entries, 20)
+  assert.equal(partial.json.historiesInjection.enabled, true, '未给出的键保留原值')
+  assert.equal(partial.json.historiesInjection.maxChars, 2000)
+  assert.equal(partial.json.historiesInjection.entries, 20)
 
   // Removed keys are refused by name, never persisted.
   const before = JSON.stringify(editor.entry.options.config)
   for (const [body, label] of [
-    [{ historys: { side: 'before' } }, 'side'],
-    [{ historys: { order: 9000 } }, 'order'],
-    [{ historys: { header: 'x' } }, 'header'],
-    [{ historys: { tail: 'y' } }, 'tail'],
+    [{ historiesInjection: { side: 'before' } }, 'side'],
+    [{ historiesInjection: { order: 9000 } }, 'order'],
+    [{ historiesInjection: { header: 'x' } }, 'header'],
+    [{ historiesInjection: { tail: 'y' } }, 'tail'],
   ]) {
     const refused = makeResponse()
     await route.handler(
@@ -668,13 +668,13 @@ function fakeEditor(initial = {}, options = {}) {
   const { root, routes } = await boot({ services: { configEditor: editor } }, {})
   const route = routes[0]
   const cases = [
-    [{ historys: { entries: 0 } }, 400, /entries/],
-    [{ historys: { enabled: 'yes' } }, 400, /enabled/],
-    [{ historys: { days: 1.5 } }, 400, /整数/],
-    [{ historys: { maxChars: 5 } }, 400, /maxChars/],
+    [{ historiesInjection: { entries: 0 } }, 400, /entries/],
+    [{ historiesInjection: { enabled: 'yes' } }, 400, /enabled/],
+    [{ historiesInjection: { days: 1.5 } }, 400, /整数/],
+    [{ historiesInjection: { maxChars: 5 } }, 400, /maxChars/],
     [{ timezone: 'Mars/Olympus' }, 400, /timezone/],
     [{ timeFormat: 'HH:MM:SS:SS' }, 400, /timeFormat/],
-    [{ historys: { nope: 1 } }, 400, /未知配置项/],
+    [{ historiesInjection: { nope: 1 } }, 400, /未知配置项/],
     [{}, 400, /没有可写入的配置项/],
   ]
   for (const [body, status, pattern] of cases) {
@@ -693,19 +693,19 @@ function fakeEditor(initial = {}, options = {}) {
   }
   assert.equal(editor.edits.length, 0, '非法值绝不能落盘')
 
-  // A legacy `policy` key is still silently ignored.
-  const legacy = makeResponse()
+  // An unknown `policy` key is silently ignored.
+  const ignored = makeResponse()
   await route.handler(
     makeRequest({
       method: 'POST',
       headers: { host: HOST, 'content-type': 'application/json' },
       body: JSON.stringify({ policy: 'whatever', dir: '.notes' }),
     }),
-    legacy,
+    ignored,
   )
-  assert.equal(legacy.statusCode, 200, legacy.raw)
-  assert.equal(legacy.json.dir, '.notes')
-  assert.equal('policy' in legacy.json, false, 'policy 不回显')
+  assert.equal(ignored.statusCode, 200, ignored.raw)
+  assert.equal(ignored.json.dir, '.notes')
+  assert.equal('policy' in ignored.json, false, 'policy 不回显')
   await rm(root, { recursive: true, force: true })
   ok('非法值一律 400 + 中文原因且不写盘；旧的 policy 键被静默忽略')
 }
@@ -768,8 +768,72 @@ function fakeEditor(initial = {}, options = {}) {
   ok('端点守卫：非回环 Host / 跨来源 / 非 JSON / 超 64KiB / 坏 JSON / 非 GET-POST 全部拒绝')
 }
 
+/* ------------------------------ 18. old `historys:` config still works */
+{
+  const { root, tools, handlers, warns, session } = await boot({}, { historys: { enabled: true, entries: 5 } })
+  for (let index = 1; index <= 6; index += 1) {
+    await call(tools, session, 'history_add', { text: `旧键配置用例 ${index}`, time: `0${index}:00:00` })
+  }
+  const text = await inject({ handlers }, session)
+  assert.match(text, /旧键配置用例 6/, '旧键 enabled 仍应开启注入')
+  assert.match(inner(text), /只显示最近 5 条/, '旧键 entries 仍应生效')
+  assert.equal(__historyState().reason, 'injected')
+  const renamed = warns.filter((line) => line.includes('已改名为 historiesInjection'))
+  assert.equal(renamed.length, 1, `旧键只 warn 一次：${warns.join(' | ')}`)
+  await rm(root, { recursive: true, force: true })
+
+  // 同一进程再次加载旧键配置：迁移提示不得重复。
+  const again = await boot({}, { historys: { enabled: true } })
+  assert.deepEqual(
+    again.warns.filter((line) => line.includes('已改名为 historiesInjection')),
+    [],
+    '旧键迁移提示每进程只出现一次',
+  )
+  await rm(again.root, { recursive: true, force: true })
+
+  // 新旧键并存时新键优先：旧键的 enabled:true 不得覆盖新键的 false。
+  const both = await boot({}, { historiesInjection: { enabled: false }, historys: { enabled: true } })
+  assert.equal(await inject(both, both.session), '', '新键优先：旧键 enabled 不得覆盖新键')
+  assert.equal(__historyState().reason, 'disabled')
+  await rm(both.root, { recursive: true, force: true })
+
+  ok('旧键 historys 配置仍按新逻辑生效（enabled/entries），warn 一次「已改名为 historiesInjection」；新旧键并存时新键优先')
+}
+
+/* ---------------- 19. POST the old key lands on historiesInjection only */
+{
+  const editor = fakeEditor({ dir: '.historylogs' })
+  const { root, routes } = await boot({ services: { configEditor: editor } }, {})
+  const route = routes[0]
+
+  const post = makeResponse()
+  await route.handler(
+    makeRequest({
+      method: 'POST',
+      headers: { host: HOST, 'content-type': 'application/json' },
+      body: JSON.stringify({ historys: { enabled: true } }),
+    }),
+    post,
+  )
+  assert.equal(post.statusCode, 200, post.raw)
+  assert.equal(post.json.historiesInjection.enabled, true)
+  assert.equal('historys' in post.json, false, '响应不含旧键')
+  assert.equal(editor.edits.length, 1, '旧键应经 configEditor 落盘')
+  const written = editor.entry.options.config
+  assert.equal(written.historiesInjection.enabled, true, '旧键必须写成新键')
+  assert.equal('historys' in written, false, '不得把旧键写进 profile')
+
+  const get = makeResponse()
+  await route.handler(makeRequest({ headers: { host: HOST } }), get)
+  assert.equal(get.statusCode, 200)
+  assert.equal(get.json.historiesInjection.enabled, true)
+  assert.equal('historys' in get.json, false, 'POST 旧键后 GET 也只含新键')
+  await rm(root, { recursive: true, force: true })
+  ok('POST 旧键 historys：200、落到 profile 的 historiesInjection.enabled，随后 GET 只含新键')
+}
+
 await rm(DSH_HOME, { recursive: true, force: true })
 if (previousHome === undefined) delete process.env.DSH_HOME
 else process.env.DSH_HOME = previousHome
 
-console.log(`\n${passed.length} historys probes passed`)
+console.log(`\n${passed.length} historiesInjection probes passed`)

@@ -1,5 +1,5 @@
 /**
- * Probes for `history_search` (0.6.0).
+ * Probes for `history_search`.
  *
  *   node test/probe-search.mjs
  *
@@ -10,9 +10,9 @@
  * `truncated`). The scan window is `searchDays` wide unless the caller passes
  * an explicit `from` — the same advice the truncation hint gives.
  *
- * `DSH_HOME` points at an empty temp dir for the whole run (the real machine
- * ships a `WorldBook/`); it is restored and every temp workspace removed at
- * the end, whether the probes passed or not.
+ * `DSH_HOME` points at an empty temp dir for the whole run, so the probes never
+ * read the machine's profile state; it is restored and every temp workspace
+ * removed at the end, whether the probes passed or not.
  */
 
 import assert from 'node:assert/strict'

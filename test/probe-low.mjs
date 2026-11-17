@@ -1,7 +1,7 @@
 /**
- * Probes for the low-severity round (AUDIT.md §10, v0.5.3): L1 cache caps,
- * L2 cross-process lock, L3 incremental entry count, L4 `truncated` split,
- * L5 lenient line parsing, L6 `ENOTDIR` reporting.
+ * Probes for the low-severity round: L1 cache caps, L2 cross-process lock,
+ * L3 incremental entry count, L4 `truncated` split, L5 lenient line parsing,
+ * L6 `ENOTDIR` reporting.
  *
  *   node test/probe-low.mjs
  *
@@ -110,13 +110,13 @@ const today = todayInShanghai()
     assert.equal(value.ok, true, JSON.stringify(value))
   }
   const sizes = __stateSizes()
+  assert.equal('recent' in sizes, false, '去重缓存已删除，__stateSizes 不再报告 recent')
   assert.equal(sizes.cap, 512)
   assert.ok(sizes.stats <= sizes.cap, `stats 超上限：${JSON.stringify(sizes)}`)
   assert.equal(sizes.stats, sizes.cap, `stats 应淘汰到恰好 512：${JSON.stringify(sizes)}`)
   assert.equal(sizes.locks, 0, `空闲后 locks 应清空：${JSON.stringify(sizes)}`)
-  assert.equal(sizes.recent, 0, `dedupeMs 0 时不记 recent：${JSON.stringify(sizes)}`)
   await rm(root, { recursive: true, force: true })
-  ok(`L1 三个 Map 都有 512 上限且空闲即清：${JSON.stringify(sizes)}`)
+  ok(`L1 两个 Map 都有 512 上限且空闲即清：${JSON.stringify(sizes)}`)
 }
 
 /* --------------------------------------------------- L2 lock file 与跨进程 */
@@ -236,7 +236,7 @@ for (let index = 1; index <= Number(count); index += 1) {
   assert.deepEqual(full.truncatedBy, { rows: false, days: false })
 
   // an old-shaped result (boolean only) still renders the rows note
-  const legacy = tools.get('history_read').output.render({}, {
+  const oldShape = tools.get('history_read').output.render({}, {
     ok: true,
     exists: true,
     relativePath: '.historylogs/x.md',
@@ -249,7 +249,7 @@ for (let index = 1; index <= Number(count); index += 1) {
     to: null,
     content: '三条',
   })[0].text
-  assert.match(legacy, /只显示最后 3\/9 条/)
+  assert.match(oldShape, /只显示最后 3\/9 条/)
   await rm(root, { recursive: true, force: true })
   ok('L4 truncated 保持布尔兼容，truncatedBy 区分 rows/days，提示文案分开给')
 }

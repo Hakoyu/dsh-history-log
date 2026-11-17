@@ -3,19 +3,22 @@
 // then renders the settings section with react-dom/server so that a broken hook
 // tree or a missing translation key fails here instead of in the Settings page.
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import { loadAppModules } from './support/app-modules.mjs'
 
 /** Plugin root, i.e. the directory that holds client.js / index.js. */
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
-/** DSH Desktop ships React and the client UI packages here; override if yours differs. */
-const APP = process.env.DSH_APP_NODE_MODULES
-  ?? 'C:/Users/HKW/AppData/Local/Programs/DSH Desktop/resources/app/node_modules'
-const appRequire = createRequire(join(APP, 'index.js'))
-const React = appRequire('react')
+// React/react-dom come from the Host app (or the repo-local harness); a missing
+// install SKIPs the probe instead of reporting a fake failure.
+const app = loadAppModules()
+if (app.reason !== undefined) {
+  console.log('SKIP probe-client: react/react-dom unavailable (' + app.reason + ')')
+  process.exit(0)
+}
+const React = app.React
 const { createElement } = React
-const { renderToString } = appRequire('react-dom/server')
+const { renderToString } = app
 
 const PRIMITIVES = {
   Button: React.forwardRef(function Button(props, ref) {
@@ -148,40 +151,38 @@ const missing = api.__test.FIELDS.filter((f) => !(f.label in zhDict) || !(f.hint
 assert('every field label + hint is translated', missing.length === 0, missing.join('|'))
 
 // --- 4. pure helpers --------------------------------------------------------
-const HEADER = '以下是本轮可供参考的重要信息：\n'
-const TAIL = '\n参考信息结束。\n\n以下是用户本轮发言：\n'
 const readyDocument = {
-  historys: { enabled: true, side: 'after', header: HEADER, tail: TAIL, entries: 12, days: 7, maxChars: 4000 },
+  historiesInjection: { enabled: true, entries: 12, days: 7, maxChars: 4000 },
   maxChars: 100,
   dir: '.historylogs',
   timeFormat: 'HH:MM:SS',
   timezone: 'Asia/Shanghai',
   guard: true,
 }
-/** 按 id 取字段，避免用下标绑定（FIELDS 已随 order 的删除而增删）。 */
+/** 按 id 取字段，避免用下标绑定（FIELDS 的增删不改变取法）。 */
 const fieldById = (id) => api.__test.FIELDS.find((field) => field.id === id)
-const ops = api.__test.diffOps(readyDocument, { ...readyDocument, historys: { ...readyDocument.historylogs, enabled: false, entries: 20 } })
+const ops = api.__test.diffOps(readyDocument, { ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, enabled: false, entries: 20 } })
 assert('diffOps emits one op per changed leaf', ops.length === 2, JSON.stringify(ops))
-assert('diffOps uses the nested historys path', JSON.stringify(ops[0].path) === '["historys","enabled"]', JSON.stringify(ops[0].path))
+assert('diffOps uses the nested historiesInjection path', JSON.stringify(ops[0].path) === '["historiesInjection","enabled"]', JSON.stringify(ops[0].path))
 assert('diffOps writes no op for unchanged leaves', !ops.some((op) => op.path[0] === 'timezone'))
 
 assert('validateDraft accepts the defaults', api.__test.validateDraft(readyDocument, zh) === null)
-assert('validateDraft rejects an out-of-range days', /回看天数/.test(api.__test.validateDraft({ ...readyDocument, historys: { ...readyDocument.historylogs, days: 500 } }, zh) ?? ''))
-assert('validateDraft accepts an empty header (头尾是可选的)', api.__test.validateDraft({ ...readyDocument, historys: { ...readyDocument.historylogs, header: '', tail: '' } }, zh) === null)
-assert('validateDraft rejects a non-string header', /头提示词/.test(api.__test.validateDraft({ ...readyDocument, historys: { ...readyDocument.historylogs, header: 5 } }, zh) ?? ''))
+assert('validateDraft rejects an out-of-range days', /回看天数/.test(api.__test.validateDraft({ ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, days: 500 } }, zh) ?? ''))
 assert('validateDraft rejects a blank dir', /流水目录/.test(api.__test.validateDraft({ ...readyDocument, dir: '  ' }, zh) ?? ''))
-assert('validateDraft rejects a non-integer entries', /注入条数/.test(api.__test.validateDraft({ ...readyDocument, historys: { ...readyDocument.historylogs, entries: 'ten' } }, zh) ?? ''))
-assert('validateDraft rejects an unknown side', /顺序/.test(api.__test.validateDraft({ ...readyDocument, historys: { ...readyDocument.historylogs, side: 'middle' } }, zh) ?? ''))
+assert('validateDraft rejects a blank timeFormat', /时间格式/.test(api.__test.validateDraft({ ...readyDocument, timeFormat: '' }, zh) ?? ''))
+assert('validateDraft rejects a non-string timeFormat', /时间格式/.test(api.__test.validateDraft({ ...readyDocument, timeFormat: 5 }, zh) ?? ''))
+assert('validateDraft rejects a non-integer entries', /注入条数/.test(api.__test.validateDraft({ ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, entries: 'ten' } }, zh) ?? ''))
+assert('validateDraft ignores keys the form no longer edits', api.__test.validateDraft({ ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, side: 'middle' } }, zh) === null, String(api.__test.validateDraft({ ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, side: 'middle' } }, zh)))
 
-assert('fieldValue falls back for a missing nested field', api.__test.fieldValue({}, fieldById('header')) === HEADER, String(api.__test.fieldValue({}, fieldById('header'))))
-assert('fieldValue keeps an empty string when the field is empty', api.__test.fieldValue({ historys: { header: '' } }, fieldById('header')) === '')
+assert('fieldValue falls back for a missing nested field', api.__test.fieldValue({}, fieldById('dir')) === '.historylogs', String(api.__test.fieldValue({}, fieldById('dir'))))
+assert('fieldValue keeps an empty string when the field is empty', api.__test.fieldValue({ dir: '' }, fieldById('dir')) === '')
 assert('fieldValue reads a nested boolean', api.__test.fieldValue(readyDocument, fieldById('enabled')) === true)
 assert('fieldValue reads a flat string', api.__test.fieldValue(readyDocument, fieldById('timeFormat')) === 'HH:MM:SS')
-assert('FIELDS has no order row and keeps header/tail', !api.__test.FIELDS.some((field) => field.id === 'order') && api.__test.FIELDS.some((field) => field.id === 'header') && api.__test.FIELDS.some((field) => field.id === 'tail'))
+assert('FIELDS has 13 rows and no header/tail/order row', api.__test.FIELDS.length === 13 && !api.__test.FIELDS.some((field) => ['header', 'tail', 'order', 'side'].includes(field.id)), api.__test.FIELDS.map((field) => field.id).join(','))
 
 // --- 5. render: native Host form already decodable ---------------------------
 const formValue = {
-  historys: { enabled: true, header: HEADER, tail: TAIL, entries: 10, days: 7, maxChars: 4000 },
+  historiesInjection: { enabled: true, entries: 10, days: 7, maxChars: 4000 },
   maxChars: 100,
   dir: '.historylogs',
   timeFormat: 'HH:MM:SS',
@@ -197,17 +198,17 @@ const useNative = (selector) => selector(nativeForm.getSnapshot())
 
 const section = api.__test.Section
 const html = renderToString(createElement(section, { t: zh, useNative, form: nativeForm, resolveForm: () => nativeForm }))
-for (const text of ['历史日志', '自动历史注入', '启用自动注入', '头提示词', '尾提示词', '流水读取', '时区', '恢复默认', '配置来源', '宿主设置服务']) {
+for (const text of ['历史日志', '自动历史注入', '启用自动注入', '流水读取', '搜索', '时区', '恢复默认', '配置来源', '宿主设置服务']) {
   assert(`render contains “${text}”`, html.includes(text))
 }
 assert('render hides the loading spinner once the Host form is ready', !html.includes('加载中…'))
 assert('render shows no error banner on the happy path', !html.includes('hl-banner'))
 assert('render marks the guard switch off', /aria-checked="false"/.test(html))
 assert('render paints numbers from the Host document', html.includes('value="10"'))
-assert('render paints the header/tail text areas', html.includes(HEADER) && html.includes(TAIL))
+assert('render paints the text inputs with the Host values', html.includes('value=".historylogs"') && html.includes('value="HH:MM:SS"'))
 // 顺序控件跟宿主设置页一致：pill 按钮 + Menu，而不是原生 <select>（原生下拉会走系统弹窗，套不上主题）。
-assert('render draws the placement control as a Host menu button', html.includes('hl-selectBtn') && !html.includes('<select'), html.slice(0, 0))
-assert('the placement button shows the current option', html.includes('世界书之后'))
+assert('render draws every settings group', ['自动历史注入', '流水读取', '搜索'].every((label) => html.includes(label)))
+assert('render uses no native <select> (Host menu styling only)', !html.includes('<select'))
 assert('the only footer action is 恢复默认 (no Save button)', html.includes('恢复默认') && !/>保存</.test(html) && !html.includes('放弃修改') && !html.includes('重新加载'))
 // 一个 class 属性可能带多个类名（如 textarea 的「hl-input hl-textarea」），要拆开看。
 const usedClasses = [...new Set((html.match(/class="([^"]+)"/g) ?? [])
@@ -229,12 +230,11 @@ assert('English render keeps the numbers', htmlEn.includes('value="10"'))
 
 // --- 8. HTTP transport: success, Host error text, non-JSON ------------------
 const responses = {
-  ok: () => ({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true, settings: { historys: { enabled: true }, dir: '.historylogs' } }) }),
+  ok: () => ({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true, settings: { historiesInjection: { enabled: true }, dir: '.historylogs' } }) }),
   wrapped: () => ({ ok: true, status: 200, text: async () => JSON.stringify({ value: { dir: '.logs' } }) }),
   hostError: () => ({ ok: false, status: 400, text: async () => JSON.stringify({ ok: false, error: '注入顺序必须是整数' }) }),
   notJson: () => ({ ok: true, status: 200, text: async () => '<html>proxy error</html>' }),
   empty: () => ({ ok: true, status: 204, text: async () => '' }),
-  worldbook: () => ({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true, settings: { dir: '.historylogs', historys: { enabled: true } }, worldbook: { present: true, header: 'H>', tail: '<T' } }) }),
 }
 let seen = null
 const call = async (kind, method = 'GET') => {
@@ -249,11 +249,8 @@ const call = async (kind, method = 'GET') => {
 const readDoc = await call('ok')
 assert('httpRead hits the plugin endpoint', seen.url === '/history-log/api')
 assert('httpRead asks for JSON and no cache', seen.init.headers.accept === 'application/json' && seen.init.cache === 'no-store')
-assert('httpRead unwraps {settings}', readDoc.document.historylogs.enabled === true && readDoc.document.dir === '.historylogs')
-assert('httpRead reports no world book when the Host omits it', readDoc.worldbook === null, JSON.stringify(readDoc.worldbook))
-const readWb = await call('worldbook')
-assert('httpRead carries worldbook metadata beside the document', readWb.worldbook?.present === true && readWb.worldbook.header === 'H>' && readWb.document.dir === '.historylogs')
-assert('httpRead also accepts {value}', (await call('wrapped')).document.dir === '.logs')
+assert('httpRead unwraps {settings}', readDoc.historiesInjection.enabled === true && readDoc.dir === '.historylogs')
+assert('httpRead also accepts {value}', (await call('wrapped')).dir === '.logs')
 assert('httpRead sends same-origin credentials', seen.init.credentials === 'same-origin')
 
 let hostError = null
@@ -274,7 +271,7 @@ assert('httpWrite posts JSON to the same path', init.method === 'POST' && init.h
 assert('httpWrite sends the whole draft document', JSON.parse(init.body).dir === '.logs')
 globalThis.fetch = async (url, init) => (init.method === 'POST' ? responses.empty() : responses.ok())
 const afterEmptyPost = await api.__test.httpWrite({ dir: '.logs' })
-assert('httpWrite falls back to a fresh read on an empty body', afterEmptyPost.dir === '.historylogs' && afterEmptyPost.historylogs.enabled === true)
+assert('httpWrite falls back to a fresh read on an empty body', afterEmptyPost.dir === '.historylogs' && afterEmptyPost.historiesInjection.enabled === true)
 
 // --- 9. the failure banner model --------------------------------------------
 assert('no banner without an error', api.__test.bannerFor({ phase: 'ready', error: null }, zh) === null)

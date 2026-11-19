@@ -338,7 +338,11 @@ function fakeEditor(config = {}) {
 }
 
 {
-  const editor = fakeEditor({ dir: '.historylogs', historiesInjection: { enabled: true } })
+  const editor = fakeEditor({
+    dir: '.historylogs',
+    historiesInjection: { enabled: true },
+    historys: { enabled: false, entries: 4 },
+  })
   const { root, routes } = await boot({ services: { configEditor: editor } }, {})
   assert.equal(routes.length, 1, '默认应注册配置端点')
   const route = routes[0]
@@ -355,6 +359,21 @@ function fakeEditor(config = {}) {
   assert.equal(post.statusCode, 200, post.raw)
   assert.deepEqual(post.json.historiesInjection, { enabled: true, entries: 12, days: 5, maxChars: 2000 })
   assert.equal(editor.entry.options.config.historiesInjection.entries, 12, '应落到 profile patch')
+  assert.equal('historys' in editor.entry.options.config, false, '写入新键时必须删除残留的旧键 historys')
+
+  // F4：Host 头大写不能把同源 Origin 误判成跨来源。
+  const upperHost = makeResponse()
+  await route.handler(
+    makeRequest({ headers: { host: 'LOCALHOST:43129', origin: 'http://localhost:43129' } }),
+    upperHost,
+  )
+  assert.equal(upperHost.statusCode, 200, upperHost.raw)
+  const upperCross = makeResponse()
+  await route.handler(
+    makeRequest({ headers: { host: 'LOCALHOST:43129', origin: 'http://evil.example' } }),
+    upperCross,
+  )
+  assert.equal(upperCross.statusCode, 403, '大写 Host 下的跨来源仍要拒绝')
 
   const get = makeResponse()
   await route.handler(makeRequest({ headers: { host: HOST } }), get)
@@ -410,10 +429,11 @@ function fakeEditor(config = {}) {
 
 {
   // 没有 configEditor 时 GET 仍可用、POST 501（设置面板要能说清原因）。
-  const { root, routes } = await boot({}, { historiesInjection: { enabled: true } })
+  const { root, routes } = await boot({}, {})
   const get = makeResponse()
   await routes[0].handler(makeRequest({ headers: { host: HOST } }), get)
   assert.equal(get.statusCode, 200, get.raw)
+  assert.equal(get.json.historiesInjection.enabled, true, '默认配置必须读回 enabled:true')
   assert.equal(get.json.historiesInjection.entries, 10, '无 configEditor 时用本进程 settings')
   assert.equal(get.json.historiesInjection.maxChars, 4000)
 

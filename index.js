@@ -48,11 +48,11 @@ export const inject = ['tools', 'workingDirectory']
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 const FILE_RE = /^(\d{4}-\d{2}-\d{2})\.md$/
 /* Read lines produced with any configured clock layout, and hand-edited
- * ones too: 1-2 digit hour, 1-2 digit minute/second, `: . - _`/space separators,
+ * ones too: 1-2 digit hour, 1-2 digit minute/second, `: . - _ /`/space separators,
  * and any amount of whitespace (including none) after the closing bracket. */
-const OLD_ENTRY_RE = /^\[(\d{1,2})[:.\-_ ](\d{1,2})(?:[:.\-_ ](\d{1,2}))?\]\s*(.+)$/
+const OLD_ENTRY_RE = /^\[(\d{1,2})[:.\-_ /](\d{1,2})(?:[:.\-_ /](\d{1,2}))?\]\s*(.+)$/
 const CLOCK_RE = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/
-const TIME_FORMAT_RE = /^HH([:.\-_ ]+)MM(?:([:.\-_ ]+)SS)?$/i
+const TIME_FORMAT_RE = /^HH([:.\-_ /]+)MM(?:([:.\-_ /]+)SS)?$/i
 
 const DEFAULTS = {
   workspace: '',
@@ -79,12 +79,11 @@ const DEFAULTS = {
    * （调用即 unknown tool），`guarded.execute` 的 ESUBAGENT 只作宿主不支持 `when`
    * 时的兜底且不落盘；只有严格的 true 才放行，写坏的值（如字符串 "true"）按禁用处理。 */
   allowSubagents: false,
-  /* automatic `<historylogs>` injection — one plugin-authored user message per
-   * user turn, returned from the first `agent/pre-step` of that turn; the
-   * previous turn's block is retired in the same step by an empty
-   * `developer/message`, so one live block stays on the surface. Off by default;
-   * `entries`/`days`/`maxChars` shape the rendered multi-day view, and the prompt
-   * around it is fixed English built by the plugin. */
+  /* 自动 `<historylogs>` 注入：默认开启（0.7.1 起，主人 2026-11-19 决定）。
+   * 只有出现新的真实输入（见 INPUT_KINDS）时，才在该回合第一个 `agent/pre-step`
+   * 注入一条插件消息；旧块在同一 step 里用空 `developer/message` 退休，
+   * 表面上始终只有一份活块。`entries`/`days`/`maxChars` 决定渲染的多日视图，
+   * 外围固定英文提示由插件生成。关掉后只退休旧块、不再注入。 */
   historiesInjectionEnabled: true,
   historiesInjectionEntries: 10,
   historiesInjectionDays: 7,
@@ -234,7 +233,7 @@ let oldSectionNoticeSent = false
  * Shape (all optional; the plugin stays byte-compatible when omitted):
  *
  *   historiesInjection:
- *     enabled: false     # 默认关闭
+ *     enabled: true      # 默认开启（0.7.1 起；填 false 关闭注入）
  *     entries: 10        # 至少展示多少条
  *     days: 7            # 最多回看多少天
  *     maxChars: 4000     # 整段字符上限
@@ -263,7 +262,7 @@ function readHistoriesInjection(config, warnings) {
     if (typeof raw !== 'object' || Array.isArray(raw)) {
       warnings.push(
         `history-log: historiesInjection 应为对象（${HISTORIES_INJECTION_KEYS.join('/')}），收到 ${describeConfigValue(raw)}；` +
-        '已按默认关闭处理（不注入）',
+        `已按默认值 ${DEFAULTS.historiesInjectionEnabled}（${DEFAULTS.historiesInjectionEnabled ? '注入' : '不注入'}）处理`,
       )
     } else {
       source = raw
@@ -291,7 +290,7 @@ function readHistoriesInjection(config, warnings) {
     else {
       warnings.push(
         `history-log: historiesInjection.enabled 应为 true/false（收到 ${describeConfigValue(source.enabled)}），` +
-        `已回退 ${DEFAULTS.historiesInjectionEnabled}（不注入）`,
+        `已回退默认值 ${DEFAULTS.historiesInjectionEnabled}（${DEFAULTS.historiesInjectionEnabled ? '注入' : '不注入'}）`,
       )
     }
   }
@@ -457,7 +456,7 @@ function cleanSummary(text) {
     .replace(/[\r\n\u2028\u2029]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-  value = value.replace(/^\[\d{1,2}[:.\-_ ]\d{1,2}(?:[:.\-_ ]\d{1,2})?\]\s*/, '')
+  value = value.replace(/^\[\d{1,2}[:.\-_ /]\d{1,2}(?:[:.\-_ /]\d{1,2})?\]\s*/, '')
   if (!value) throw new Error('text 不能为空：这里要写本回合的一句话摘要')
   return value
 }
@@ -534,10 +533,10 @@ async function realTarget(target) {
  * Forbids writing outside the workspace; enforced per call on the real
  * (link-resolved) path, not only on the lexical one.
  */
-async function assertInside(root, target, label) {
-  const realRoot = await realTarget(root)
+async function assertInside(root, target, label, realRoot) {
+  const resolvedRoot = realRoot ?? await realTarget(root)
   const real = await realTarget(target)
-  const rel = relative(realRoot, real)
+  const rel = relative(resolvedRoot, real)
   if (rel.startsWith('..') || isAbsolute(rel)) {
     throw new Error(`${label}必须在工作区内：${target}`)
   }
@@ -658,7 +657,9 @@ async function withFileLock(file, run) {
   try {
     return await run()
   } finally {
-    handle.close().catch(() => {})
+    // Windows 上句柄未释放时 unlink 会报 EBUSY/EPERM，.lock 残留会让后续写入
+    // 空等 LOCK_STALE_MS，所以必须先等 close 完成再删锁文件。
+    await handle.close().catch(() => {})
     await fsp.unlink(lockPath).catch(() => {})
   }
 }
@@ -1153,17 +1154,141 @@ function searchLimitArg(value, fallback) {
   return parsed
 }
 
+/** 扫描耗时预算：超过就让 history_search 提前停下并标记 truncated.scan='budget'。 */
+const SEARCH_BUDGET_MS = 5000
+
+/**
+ * 静态拒绝明显会导致灾难性回溯的正则写法（零依赖，只看结构，不做完整分析）：
+ *
+ *   1. 分组内部已含「可重复量词」或交替，分组整体又跟一个可重复量词
+ *      —— (a+)+、(a*)*、(a|a)+、(a|ab){2,} 这类嵌套重复；分组闭合时会把
+ *      这两个标记向父组传播，所以 ((a+))+、(((a+)))+、((a+))+$ 这类「量词
+ *      藏在更深一层括号」的包装组也会被拒绝，而 ((ab))+ 这种组内没有任何
+ *      量词/交替的包装组不受影响（等价 (ab)+）；
+ *   2. 连续量词 —— **、*+、++ 等本身就是笔误的写法。
+ *
+ * (foo|bar)? 这类只匹配一次的分组、[+*] 字符类、\+ 转义都不会被误伤；
+ * 真正非法的正则仍由 new RegExp 报错兜底。这里是第一道防线：扫描预算只能
+ * 在行与行之间检查，单次 RegExp.test 无法被中断（见 searchHistory）。
+ * @returns {string|null} 拒绝原因；null 表示可以交给 RegExp 编译
+ */
+function dangerousRegexReason(pattern) {
+  const groups = []
+  let atom = null // 最近一个原子：只有刚闭合的分组值得记录
+  let quantified = false // 上一个 token 是量词（用于发现连续量词）
+  let lazy = false // 上一个量词已带惰性修饰 ?
+  let inClass = false
+  for (let index = 0; index < pattern.length; index += 1) {
+    const char = pattern[index]
+    if (char === '\\') {
+      index += 1 // 转义字符不是量词、也不参与分组结构
+      atom = null
+      quantified = false
+      lazy = false
+      continue
+    }
+    if (inClass) {
+      if (char === ']') inClass = false
+      continue
+    }
+    if (char === '[') {
+      inClass = true
+      atom = null
+      quantified = false
+      lazy = false
+      continue
+    }
+    if (char === '(') {
+      groups.push({ repeat: false, alternation: false })
+      atom = null
+      quantified = false
+      lazy = false
+      continue
+    }
+    if (char === ')') {
+      const group = groups.pop() ?? { repeat: false, alternation: false }
+      // 分组闭合时把「组内已有量词/交替」的标记向父组传播：这样外层量词检查的是
+      // 整棵子树，而不是只看直接父组。((a+))+、(((a+)))+、((a|a))+ 因此会被拒；
+      // ((ab))+ 的子组没有量词/交替，标记为假，仍是安全的 (ab)+。
+      const parent = groups[groups.length - 1]
+      if (parent !== undefined) {
+        if (group.repeat) parent.repeat = true
+        if (group.alternation) parent.alternation = true
+      }
+      atom = group
+      quantified = false
+      lazy = false
+      continue
+    }
+    if (char === '|') {
+      if (groups.length > 0) groups[groups.length - 1].alternation = true
+      atom = null
+      quantified = false
+      lazy = false
+      continue
+    }
+    if (char === '*' || char === '+' || char === '?' || char === '{') {
+      let body = char
+      let repeat = char === '*' || char === '+'
+      if (char === '{') {
+        const match = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(index))
+        if (match === null) {
+          // 不是量词的 { 按普通原子处理，交给 RegExp 自己判断合法性。
+          atom = null
+          quantified = false
+          lazy = false
+          continue
+        }
+        body = match[0]
+        index += body.length - 1
+        const bounds = /^\{\d+,(\d*)\}$/.exec(body)
+        repeat = bounds !== null && (bounds[1] === '' || Number(bounds[1]) >= 2)
+      }
+      if (quantified) {
+        if (char === '?' && lazy === false) {
+          // a+? 是合法的惰性量词，不算连续量词。
+          lazy = true
+          continue
+        }
+        return '连续量词 ' + JSON.stringify(pattern.slice(Math.max(0, index - 1), index + 1))
+      }
+      if (repeat && atom !== null && (atom.repeat || atom.alternation)) {
+        return '分组内已含量词或交替，分组整体又重复匹配（' + JSON.stringify(body) + '）；'
+          + '大范围日志上会灾难性回溯，请改用关键词或简化正则'
+      }
+      if (repeat) {
+        if (groups.length > 0) groups[groups.length - 1].repeat = true
+        quantified = true
+        lazy = false
+      } else {
+        quantified = false
+        lazy = false
+      }
+      atom = null
+      continue
+    }
+    atom = null
+    quantified = false
+    lazy = false
+  }
+  return null
+}
+
 /**
  * Search the *body* of the logged entries by content (substring or regex).
  * `history_read` answers "what happened that day"; this answers "where did we
  * write about X". Only lines `parseEntry` recognizes take part: the `# date`
  * heading and hand-written prose are not search results.
  *
- * The scan walks at most `searchDays` calendar days (anchored at `to`, or at
- * today when it is absent — an explicit `from` asks for older history and
- * replaces that window) and stops once `searchMaxLines` file lines have been
- * read. Both limits are reported through `truncated.scan` instead of being
- * silently applied, because `totalHits` is only the count inside the scan.
+ * 扫描范围：从 `to`（缺省为今天）往前最多 `searchDays` 个自然日——显式 `from`
+ * 表示“再往前找”，会替换这个窗口；同时限制读取的文件总行数 `searchMaxLines`
+ * 与总耗时 `SEARCH_BUDGET_MS`。三种中止原因都写进 `truncated.scan`（实际中止
+ * 原因）与 `truncated.scans`（可多项共存），不静默截断：`totalHits` 只是扫描
+ * 范围内的命中数。
+ *
+ * 预算只在「行与行之间」（每 512 行一次）以及每个文件读完后检查：单次
+ * `RegExp.test` 是同步调用、无法中途打断，因此灾难性回溯首先由静态的
+ * `dangerousRegexReason` 拒绝兜底，预算只限制整个扫描读取的时间上限。
  */
 async function searchHistory(ctx, settings, args, exec) {
   const root = await workspaceRoot(ctx, settings, exec)
@@ -1197,6 +1322,14 @@ async function searchHistory(ctx, settings, args, exec) {
 
   let match
   if (regex) {
+    // 先做静态危险构造检查：JS 正则没有超时，`(a+)+` 这类模式足以卡死事件循环。
+    const danger = dangerousRegexReason(query)
+    if (danger !== null) {
+      throw codedError(
+        'EINVAL',
+        `正则表达式过于危险已拒绝（${query}）：${danger}；可改用关键词（regex:false）或简化正则`,
+      )
+    }
     let pattern
     try {
       pattern = new RegExp(query, ignoreCase ? 'i' : '')
@@ -1214,7 +1347,9 @@ async function searchHistory(ctx, settings, args, exec) {
 
   const today = nowInZone(settings).date
   const dir = logDir(settings, root)
-  await assertInside(root, dir, '日志目录')
+  // 根目录的真实路径只解析一次：日期文件逐个 realpath 是大范围检索的主要开销。
+  const rootReal = await realTarget(root)
+  await assertInside(root, dir, '日志目录', rootReal)
 
   let names = []
   try {
@@ -1246,10 +1381,14 @@ async function searchHistory(ctx, settings, args, exec) {
   let daysScanned = 0
   let entriesScanned = 0
   let linesRead = 0
-  let scan = daysCut ? 'days' : null
+  const started = Date.now()
+  let aborted = null // 真正让扫描停下的原因：'lines' | 'budget'
   for (const date of scanDates) {
     const file = logFile(settings, root, date)
-    await assertInside(root, file, '日志文件')
+    // 日期文件名由 FILE_RE 约束，目录也做过真实路径校验：非软链文件不必再
+    // 逐文件两次 realpath；软链仍走 assertInside（并复用已解析的 rootReal）。
+    const info = await fsp.lstat(file).catch(() => null)
+    if (info?.isSymbolicLink()) await assertInside(root, file, '日志文件', rootReal)
     let content
     try {
       content = await fsp.readFile(file, 'utf8')
@@ -1264,6 +1403,11 @@ async function searchHistory(ctx, settings, args, exec) {
     daysScanned += 1
     linesRead += lines.length
     for (let index = 0; index < lines.length; index += 1) {
+      // 每 512 行查一次预算，避免每行都读时钟；命中后立即中止。
+      if ((index & 511) === 511 && Date.now() - started > SEARCH_BUDGET_MS) {
+        aborted = 'budget'
+        break
+      }
       const entry = parseEntry(settings, lines[index])
       if (!entry) continue
       entriesScanned += 1
@@ -1280,12 +1424,23 @@ async function searchHistory(ctx, settings, args, exec) {
         text: lines[index],
       })
     }
+    if (aborted !== null) break
+    if (Date.now() - started > SEARCH_BUDGET_MS) {
+      aborted = 'budget'
+      break
+    }
     // `>` rather than `>=`: the file being read already counts as scanned.
     if (linesRead > settings.searchMaxLines) {
-      scan = 'lines'
+      aborted = 'lines'
       break
     }
   }
+  const scans = []
+  if (daysCut) scans.push('days')
+  if (aborted === 'lines') scans.push('lines')
+  if (aborted === 'budget') scans.push('budget')
+  // 兼容旧字段 `truncated.scan`：取实际中止原因，没有中止时才是天数窗口。
+  const scan = aborted ?? (daysCut ? 'days' : null)
 
   // One order drives both the slice and the rendering: newest-first keeps the
   // newest `limit` hits, oldest-first keeps the oldest ones.
@@ -1335,6 +1490,7 @@ async function searchHistory(ctx, settings, args, exec) {
     totalHits,
     returned: returned.length,
     truncated: { rows: returned.length < totalHits, scan },
+    scans,
     content,
   }
 }
@@ -1453,17 +1609,16 @@ const blockCache = new Map()
 const warnedOnce = new Set()
 
 /**
- * Diagnostics for `test/probe-*.mjs` and for the log line: what the last
- * injection pass did. `reason` is one of
+ * 诊断（`test/probe-*.mjs` 与日志行共用）：最近一次注入处理做了什么。`reason`：
  *
- *   - the message-decision path: `injected` (a block rode `decision.messages`
- *     into this step) | `retired-only` (nothing to inject, old blocks are being
- *     retired) | `empty` | `disabled`;
- *   - shared: `same-turn` | `subagent` | `unavailable` | `error`;
- *   - the append path: `appended` | `unchanged` | `kept` | `no-system-head`.
+ *   - message-decision 路径：`injected`（块随 `decision.messages` 进入本步）|
+ *     `retired-only`（没有可注入内容，正在退休旧块）| `empty` | `disabled`；
+ *   - 共用：`same-turn` | `no-new-input`（没有新输入，闸门直接跳过）|
+ *     `unchanged-content`（渲染结果与现有活块相同，跳过并推进输入基线）|
+ *     `subagent` | `unavailable` | `error`；
+ *   - append 路径：`appended` | `kept` | `no-system-head`。
  *
- * `injected`/`seq` hold the sequence numbers relevant to that pass; `at` is the
- * wall clock of the pass.
+ * `injected`/`seq` 保存与该次处理相关的序列号；`at` 是处理时刻。
  */
 const lastSync = { at: 0, reason: 'never', length: 0, injected: null, seq: null }
 
@@ -1474,9 +1629,9 @@ const lastSync = { at: 0, reason: 'never', length: 0, injected: null, seq: null 
  * `session/disposed` bookkeeping or a bounded-eviction sweep. Module scope on
  * purpose — a config edit disposes and re-applies the plugin, and the new
  * instance must still know that the current user turn was already served (or
- * that the switch flipped mid-turn).
+ * that the switch flipped mid-turn). `__resetState()` 会重新赋一个新的 WeakMap。
  */
-const injectionTurnState = new WeakMap()
+let injectionTurnState = new WeakMap()
 
 /**
  * Diagnostics only: how many live sessions currently hold turn state. The
@@ -1518,20 +1673,147 @@ let messageDecisionMode = 'unknown'
  *
  *   `{ turn, step, signal, stale: number[], retireQueued, admitted, injectedId }`
  */
-const pendingBySession = new WeakMap()
+let pendingBySession = new WeakMap() // __resetState() 会重建
 
 /**
  * Open turn/step per Session, maintained incrementally from `session/event`.
  * The host requires step-scoped events to match an open `(turn, step)` exactly,
  * so retirement reads it instead of guessing.
  */
-const openBySession = new WeakMap()
+let openBySession = new WeakMap() // __resetState() 会重建
 
 /** Diagnostics: the last retirement batch (block count + the seqs it shadowed). */
 const lastRetire = { at: 0, count: 0, seqs: [] }
 
 /** Diagnostics: seq the host wrote our injected message at (`null` until seen). */
 let lastAdmittedSeq = null
+
+/**
+ * 注入输入闸的每会话基线，keyed by the live Session object（与 `injectionTurnState`
+ * 同一套对象身份语义）。
+ *
+ * 真实宿主顺序是 claim → `agent/pre-step` → `step/start` → append `user/message`
+ * （dsh-agent-loop/src/agent.ts），所以「本轮有没有新输入」必须以 pre-step 拿到的
+ * `payload.messages`（claimed 批次）为主依据；`session/event` 只做 id 级对账与
+ * surface 侧诊断，不再单独推进闸门。
+ *
+ *   - `inputVersion`：累计观察到的不同输入 id 数（claimed 或落盘都算，id 去重）。
+ *   - `injectedVersion`：已经注入（或确认无需重复注入）到的 `inputVersion`。
+ *   - `inputIds`：已计数的消息 id 集合，保证 claim 与随后落盘的同一条消息只算一次。
+ *   - `lastClaimKey` / `lastClaimCount`：最近一次 pre-step 的 claimed 指纹与条数（诊断）。
+ *   - `lastInputSeq` / `injectedInputSeq`：surface 侧诊断（落盘输入事件的 seq）。
+ *
+ * 初始版本都是 0 / -1：插件刚 apply / 会话刚恢复时没有观察到任何输入，第一次
+ * 注入要等真正的输入出现（PLAN-07 §9 D3）。
+ */
+let inputStateBySession = new WeakMap() // __resetState() 会重建
+
+/** 诊断：最后处理过的会话的输入基线读数（WeakMap 不可枚举，只能这样暴露）。 */
+const lastInput = {
+  inputSeq: -1,
+  injectedSeq: -1,
+  inputVersion: 0,
+  injectedVersion: 0,
+  claims: 0,
+  claimInputs: 0,
+}
+
+/**
+ * 输入白名单：只有这些 `source.kind` 的 `user/message` 才算「有新输入」。
+ * 来源是本机真实会话日志实测（EVIDENCE-07 §1.5/§1.7）：`agent-teams` / `tool-jobs`
+ * 等第三方插件 kind 只在真实日志里可见，不能只按第一方声明写。
+ * 明确排除：`dsh-history-log`（自己的注入）、`dsh-mnemon`（上下文 recall，
+ * 注意不是 `mnemon`）、`time-context` / `runtime-context` / `agent-instructions` /
+ * `skill-catalog` / `spine-checkpoint` / `ptc-mode` / `dsh-rewind` /
+ * `model-selection` / `compact-checkpoint`。
+ */
+const INPUT_KINDS = new Set([
+  'user', // 人类提问（user-rpc 也落在 kind:'user'）
+  'agent-teams', // 队友消息
+  'subagent-settled', // 子代理结束
+  'tool-jobs', // 后台任务通知
+  'agent-message', // 其它 agent 的 relay
+  'schedule', // 定时任务触发
+  'webhook',
+])
+
+/** 把状态同步到模块级诊断快照（__historyState 只能读取「最后处理过的会话」）。 */
+function syncInputSnapshot(state) {
+  lastInput.inputSeq = state.lastInputSeq
+  lastInput.injectedSeq = state.injectedInputSeq
+  lastInput.inputVersion = state.inputVersion
+  lastInput.injectedVersion = state.injectedVersion
+  lastInput.claims = state.lastClaimCount
+  lastInput.claimInputs = state.lastClaimInputs
+}
+
+/**
+ * 读取（必要时创建）一个会话的输入基线。`session.seq` 只在记录落盘事件时作
+ * seq 缺省的兜底，不参与初始基线。
+ */
+function inputStateOf(session) {
+  let state = inputStateBySession.get(session)
+  if (state === undefined) {
+    state = {
+      inputVersion: 0,
+      injectedVersion: 0,
+      inputIds: new Set(),
+      lastClaimKey: '',
+      lastClaimCount: 0,
+      lastClaimInputs: 0,
+      lastInputSeq: -1,
+      injectedInputSeq: -1,
+    }
+    inputStateBySession.set(session, state)
+  }
+  syncInputSnapshot(state)
+  return state
+}
+
+/** 记录一条输入（claimed 消息或落盘的 user/message）：同一 id 只算一次。 */
+function recordInput(state, { id, kind }) {
+  if (typeof kind !== 'string' || !INPUT_KINDS.has(kind)) return false
+  if (typeof id === 'string' && id) {
+    if (state.inputIds.has(id)) return false
+    state.inputIds.add(id)
+  }
+  state.inputVersion += 1
+  return true
+}
+
+/**
+ * 从 pre-step 的 `payload.messages`（真实宿主的 claimed 批次）收集本轮输入。
+ * 返回新增的输入条数；同一个 id 在随后落盘时不会再次推进版本。
+ */
+function collectClaimedInputs(state, messages) {
+  if (!Array.isArray(messages)) {
+    state.lastClaimKey = ''
+    state.lastClaimCount = 0
+    state.lastClaimInputs = 0
+    syncInputSnapshot(state)
+    return 0
+  }
+  const fingerprint = []
+  let added = 0
+  for (const message of messages) {
+    const id = typeof message?.id === 'string' ? message.id : ''
+    const kind = message?.source?.kind
+    fingerprint.push(id + ':' + String(kind ?? ''))
+    if (recordInput(state, { id, kind })) added += 1
+  }
+  state.lastClaimKey = fingerprint.join('|')
+  state.lastClaimCount = messages.length
+  state.lastClaimInputs = added
+  syncInputSnapshot(state)
+  return added
+}
+
+/** 注入成功（或内容签名相同、无需重复注入）后推进输入基线。 */
+function markInputInjected(state) {
+  state.injectedVersion = state.inputVersion
+  state.injectedInputSeq = state.lastInputSeq
+  syncInputSnapshot(state)
+}
 
 function noteSync(reason, length, extra = {}) {
   lastSync.at = Date.now()
@@ -2013,6 +2295,31 @@ function onSessionEvent(session, event, warn) {
   }
 
   const pending = pendingBySession.get(session)
+
+  // 记录「新输入」：只有白名单来源的用户消息才算（见 INPUT_KINDS）；自己注入的
+  // 块（source.kind 是插件名 / 命中 pending.injectedId）与上下文类消息一律不计。
+  // 没有退休计划的会话也要执行，否则它们永远攒不到输入基线。
+  if (event.type === 'user/message') {
+    const data = event.data
+    const kind = data?.source?.kind
+    const own = kind === name
+      || (pending !== undefined && pending.injectedId !== undefined && data?.id === pending.injectedId)
+    if (!own && typeof kind === 'string' && INPUT_KINDS.has(kind)) {
+      const state = inputStateOf(session)
+      const seq = typeof event.seq === 'number'
+        ? event.seq
+        : (typeof session.seq === 'number' ? session.seq - 1 : state.lastInputSeq)
+      // 与 pre-step 的 claim 按 id 对账：claim 已计入的 id 不再推进版本，只补上
+      // surface 侧 seq 诊断；若该版本已注入，injectedSeq 同步跟进。
+      const added = recordInput(state, { id: data?.id, kind })
+      if (seq > state.lastInputSeq) state.lastInputSeq = seq
+      if (!added && state.injectedVersion >= state.inputVersion) {
+        state.injectedInputSeq = state.lastInputSeq
+      }
+      syncInputSnapshot(state)
+    }
+  }
+
   if (pending === undefined) return
 
   if (event.type === 'step/start'
@@ -2092,7 +2399,9 @@ function onSessionEvent(session, event, warn) {
  *
  *   1. subagent → untouched (and no plan is recorded);
  *   2. no `session.append` → one warning, nothing written (retirement needs it);
- *   3. same `turn` + same `enabled` → `same-turn`;
+ *   3. 同 `turn` + 同 `enabled` + 没有新输入 → `same-turn`；开启注入但本 turn
+ *      还没有任何新的真实输入（INPUT_KINDS）→ `no-new-input`，不建 pending、
+ *      不退休、不写事件；
  *   4. switch off / empty render → inject nothing but still retire every old
  *      block (`retired-only`): switching injection off **clears** the surface;
  *   5. the `system/message` head is the host's business: it writes the prompt
@@ -2140,6 +2449,11 @@ function injectBlock(ctx, settings, payload, decision, warn) {
     return decision
   }
 
+  // 真实宿主的本轮输入只存在于 pre-step 的 payload.messages（claim 之后、落盘之前）：
+  // 先记账，闸门与 L1/L2 降级路径都以它为准；session/event 之后按 id 对账。
+  const input = inputStateOf(session)
+  collectClaimedInputs(input, payload?.messages)
+
   const appendFallback = () => {
     syncBlock(ctx, settings, agent, payload, warn)
     return decision
@@ -2167,9 +2481,20 @@ function injectBlock(ctx, settings, payload, decision, warn) {
   }
 
   const enabled = settings.historiesInjectionEnabled === true
+  // 输入闸（PLAN-06 并入）：同 turn 快路径只在「没有新输入」时直接返回；有新输入
+  // （steer / 队友消息 …）就继续往下，允许同 turn 再注入一次。版本号按消息 id
+  // 累计，claim 与随后落盘的同一条输入只算一次。
+  const hasNewInput = input.inputVersion > input.injectedVersion
   const previous = injectionTurnState.get(session)
-  if (previous !== undefined && previous.turn === turn && previous.enabled === enabled) {
+  if (previous !== undefined && previous.turn === turn && previous.enabled === enabled
+    && (!enabled || !hasNewInput)) {
     noteSync('same-turn', 0)
+    return decision
+  }
+  // 开启注入时没有新输入 → 不创建 pending、不退休、不写任何事件（旧块留在表面上）。
+  // 关闭注入时保持原语义（same-turn → 退休旧块）。
+  if (enabled && !hasNewInput) {
+    noteSync('no-new-input', 0)
     return decision
   }
   // Recorded before the work below: one attempt per turn, even when it fails.
@@ -2181,8 +2506,20 @@ function injectBlock(ctx, settings, payload, decision, warn) {
 
   // Every block on the surface right now belongs to an earlier turn: this
   // turn's own message cannot exist yet (pre-step runs before step/start).
-  const stale = liveInjections(session).map((entry) => entry.seq)
+  const live = liveInjections(session)
   const block = enabled ? historyBlockSync(ctx, settings, agent, warn) : ''
+  // 内容签名（第二道闸）：渲染文本与最新活块完全一致时不必再注入，避免每个 turn
+  // 都写一份内容相同的块；推进输入基线，后续 step 不再反复重算。
+  if (block) {
+    const text = `${HISTORYLOG_PREFIX}\n${block}`
+    const latest = live.at(-1)
+    if (latest !== undefined && latest.text === text) {
+      markInputInjected(input)
+      noteSync('unchanged-content', block.length, { seq: latest.seq })
+      return decision
+    }
+  }
+  const stale = live.map((entry) => entry.seq)
   const pending = {
     turn,
     step,
@@ -2224,6 +2561,7 @@ function injectBlock(ctx, settings, payload, decision, warn) {
     source: { kind: name, form: HISTORYLOG_FORM },
   }
   pending.injectedId = message.id
+  markInputInjected(input)
   noteSync('injected', block.length)
   return { ...decision, messages: [...decision.messages, message] }
 }
@@ -2245,9 +2583,8 @@ function injectBlock(ctx, settings, payload, decision, warn) {
  *   1. subagent (`delegationDepth`/`subagentDepth` > 0) → untouched;
  *   2. no `session.append` → one warning, no injection, never a fallback to
  *      request rewriting;
- *   3. same `turn` and same `enabled` as the last pass for this session → skip
- *      (`same-turn`): the first step of the turn already served it, and later
- *      steps (including ones after `history_add`) must not write;
+ *   3. 同 `turn` + 同 `enabled` + 没有新输入 → `same-turn`；开启注入但本 turn
+ *      还没有任何新的真实输入（见 `INPUT_KINDS`）→ `no-new-input`，不写事件；
  *   4. `historiesInjection.enabled: false` or an empty render → **write nothing**
  *      (`disabled` / `empty`), and keep whatever block is already on the surface
  *      (`kept`): switching injection off must never touch the log again. The
@@ -2256,14 +2593,11 @@ function injectBlock(ctx, settings, payload, decision, warn) {
  *   5. no `system/message` on the surface yet → `no-system-head`, nothing
  *      written: a user message ahead of the protected system head makes the
  *      session unloadable (see `hasSystemHead`);
- *   6. a new `turn` → append one fresh `user/message` (`source.form: 'recall'`)
- *      whose `surfaceOp` **replaces** the newest existing block, so the surface
- *      keeps one effective injection instead of growing a second node. This
- *      happens even when the rendered text is identical, because the block
- *      belongs at the tail of the new turn;
- *   7. `turn` missing (host did not pass it) → no turn dedupe; an identical
- *      render keeps the existing node (`unchanged`), anything else takes the
- *      same replace-the-newest append.
+ *   6. 有新 `turn` 且渲染文本与最新活块不同 → append 一条新 `user/message`
+ *      (`source.form: 'recall'`)，`surfaceOp` **替换**最新块，表面上始终只有
+ *      一份有效注入；文本完全相同时走内容签名（`unchanged-content`）跳过，
+ *      并推进输入基线，避免每个 turn 都写一份重复块；
+ *   7. `turn` 缺失（宿主没传）→ 没有 turn 去重，但仍受输入闸与内容签名约束。
  *
  * This path writes **no step-scoped event**: `agent/pre-step` runs before
  * `step/start` and the host requires a `developer/message` inside an open step,
@@ -2289,18 +2623,22 @@ function syncBlock(ctx, settings, agent, payload, warn) {
     return
   }
 
-  // One injection per user turn, not per model step: `agent/pre-step` fires
-  // for every step of a turn (and again after each tool batch), while the block
-  // is wanted once per turn. `enabled` participates in the comparison, so
-  // flipping the switch mid-turn still takes effect instead of being swallowed
-  // by the skip (it now means "write nothing", rule 4). `turn` absent on a host
-  // that does not pass it: skip the dedupe entirely and fall back to the older
-  // render-and-compare path.
+  // 每个用户轮次只要一份注入，而不是每个模型 step 一份：`agent/pre-step` 每个
+  // step 都会触发（工具批次后还会再来一次），但块只需要一轮一份。`enabled` 参与
+  // 比较，所以同轮内切换开关会立即生效（按规则 4 变成「什么都不写」）。宿主不传
+  // `turn` 时跳过 turn 去重，但下面的输入闸与内容签名仍然生效。
   const turn = payload?.turn
   const enabled = settings.historiesInjectionEnabled === true
+  // 输入闸（与 injectBlock 同一套判据）：有新输入才允许写；同 turn 快路径也必须
+  // 先看输入版本，否则同 turn 内后到的输入永远拿不到注入。这里再收集一次是幂等的
+  // （id 去重），保证单独走 append 路径时也有 claimed 输入。
+  const input = inputStateOf(session)
+  collectClaimedInputs(input, payload?.messages)
+  const hasNewInput = input.inputVersion > input.injectedVersion
   if (turn !== undefined) {
     const previous = injectionTurnState.get(session)
-    if (previous !== undefined && previous.turn === turn && previous.enabled === enabled) {
+    if (previous !== undefined && previous.turn === turn && previous.enabled === enabled
+      && (!enabled || !hasNewInput)) {
       noteSync('same-turn', 0)
       return
     }
@@ -2310,9 +2648,14 @@ function syncBlock(ctx, settings, agent, payload, warn) {
     }
     injectionTurnState.set(session, { turn, enabled })
   }
+  if (enabled && !hasNewInput) {
+    // 没有新输入：不写事件、不创建 pending、不动表面。
+    noteSync('no-new-input', 0)
+    return
+  }
 
   const existing = liveInjections(session)
-  const block = settings.historiesInjectionEnabled ? historyBlockSync(ctx, settings, agent, warn) : ''
+  const block = enabled ? historyBlockSync(ctx, settings, agent, warn) : ''
 
   if (!block) {
     // Nothing to inject this pass, so nothing is written — a switch-off (or an
@@ -2336,10 +2679,10 @@ function syncBlock(ctx, settings, agent, payload, warn) {
 
   const text = `${HISTORYLOG_PREFIX}\n${block}`
   const latest = existing.at(-1)
-  if (turn === undefined && latest !== undefined && latest.text === text) {
-    // Fallback path only (no `turn` on this host): an identical render keeps
-    // the existing node instead of stacking a duplicate.
-    noteSync('unchanged', block.length, { seq: latest.seq })
+  // 内容签名（第二道闸）：渲染结果与最新活块完全一致时跳过写入并推进输入基线。
+  if (latest !== undefined && latest.text === text) {
+    markInputInjected(input)
+    noteSync('unchanged-content', block.length, { seq: latest.seq })
     return
   }
 
@@ -2378,6 +2721,7 @@ function syncBlock(ctx, settings, agent, payload, warn) {
     )
     return
   }
+  markInputInjected(input)
   noteSync('appended', block.length, { injected: event?.seq ?? null })
 }
 
@@ -2542,7 +2886,9 @@ function configRequestRejection(request) {
     } catch {
       return { status: 403, error: 'Origin 头格式不合法' }
     }
-    if (originHost !== String(request.headers?.host ?? '')) {
+    // `new URL(origin).host` 的主机名恒为小写，hostHeader 已在上面规范化；
+    // 直接比原始 Host 头会把大写 Host（如 LOCALHOST:1234）误报成跨源。
+    if (originHost.toLowerCase() !== hostHeader) {
       return { status: 403, error: '跨来源请求已拒绝' }
     }
   }
@@ -2621,14 +2967,36 @@ function createConfigHandler(ctx, settings, log) {
       }
       if (request.method !== 'POST') return send(405, { ok: false, error: '只支持 GET 与 POST' })
 
-      let raw = ''
-      for await (const chunk of request) {
-        raw += chunk
-        // A chunked body carries no content-length, so bound the stream too.
-        if (raw.length > CONFIG_BODY_LIMIT) {
-          return send(413, { ok: false, error: '请求体过大（上限 64KiB）' })
+      // 按 UTF-8 字节计数并收集原始 Buffer：既不能让一个中文字符按 3 字节绕过
+      // 64KiB 上限，也不能把跨 chunk 的多字节字符解码成 U+FFFD。
+      const chunks = []
+      let totalBytes = 0
+      let tooLarge = false
+      try {
+        for await (const chunk of request) {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
+          totalBytes += buffer.length
+          // A chunked body carries no content-length, so bound the stream too.
+          if (totalBytes > CONFIG_BODY_LIMIT) {
+            tooLarge = true
+            // 提前结束迭代：Node 会销毁可读流，这里再显式 destroy 一次（夹具可能没有）。
+            break
+          }
+          chunks.push(buffer)
         }
+      } catch (error) {
+        // 中止读取时清理阶段的错误不能盖掉 413 响应；其它读错误照常抛出。
+        if (!tooLarge) throw error
       }
+      if (tooLarge) {
+        try {
+          request.destroy?.()
+        } catch {
+          /* 测试夹具与旧宿主可能没有 destroy */
+        }
+        return send(413, { ok: false, error: '请求体过大（上限 64KiB）' })
+      }
+      const raw = Buffer.concat(chunks).toString('utf8')
       if (!raw.trim()) return send(400, { ok: false, error: '请求体为空：POST 需要完整配置文档' })
       let input
       try {
@@ -2664,6 +3032,9 @@ function createConfigHandler(ctx, settings, log) {
               ...(current?.historiesInjection ?? {}),
               ...patch.historiesInjection,
             }
+            // 新键一旦落盘，旧的 historys 就只是历史残留：删掉它，避免 panel
+            // 每次读回都看到已经迁移过的旧配置。
+            delete next.historys
           }
           if (patch.search) next.search = { ...(current?.search ?? {}), ...patch.search }
           written = next
@@ -2792,19 +3163,31 @@ function paintList(value) {
 function paintSearch(value, settings) {
   if (value.ok === false) return failure(value, 'history_search')
   const stats = `扫描 ${value.daysScanned} 天 · ${value.entriesScanned} 条记录`
-  if (value.totalHits === 0) {
-    return [{ type: 'text', text: `history_search · 没有找到「${value.query}」（${stats}）` }]
-  }
-  const lines = [`history_search · "${value.query}" · 命中 ${value.totalHits} 条（${stats}）`]
   const notes = []
   if (value.truncated?.rows) {
     const end = value.sort === 'oldest' ? '最早' : '最新'
     notes.push(`只显示${end} ${value.returned}/${value.totalHits} 条，缩小 from/to 或加大 limit`)
   }
-  if (value.truncated?.scan === 'days') {
+  // `scans` 是 0.7.1 起的完整中止原因列表；旧结果只有 `truncated.scan`，一并兼容。
+  const scans = Array.isArray(value.scans)
+    ? value.scans
+    : (typeof value.truncated?.scan === 'string' ? [value.truncated.scan] : [])
+  if (scans.includes('days')) {
     notes.push(`只扫了最近 ${settings?.searchDays ?? 30} 天，更早的用 from 指定`)
   }
-  if (notes.length > 0) lines.push(`（${notes.join('；')}）`)
+  if (scans.includes('lines')) {
+    notes.push(`已达到扫描行数上限 ${settings?.searchMaxLines ?? 200000} 行，请缩小日期范围或调大 search.maxLines`)
+  }
+  if (scans.includes('budget')) {
+    notes.push(`扫描超过 ${SEARCH_BUDGET_MS / 1000} 秒预算已提前停止，请缩小日期范围或改用关键词`)
+  }
+  const tail = notes.length > 0 ? `（${notes.join('；')}）` : ''
+  if (value.totalHits === 0) {
+    // 0 命中也要说清楚扫描是否被截断（预算/行数/天数），否则调用方会误以为查全了。
+    return [{ type: 'text', text: `history_search · 没有找到「${value.query}」（${stats}）${tail}` }]
+  }
+  const lines = [`history_search · "${value.query}" · 命中 ${value.totalHits} 条（${stats}）`]
+  if (tail) lines.push(tail)
   if (value.content) lines.push(value.content)
   return [{ type: 'text', text: lines.join('\n') }]
 }
@@ -2908,12 +3291,12 @@ export function apply(ctx, config = {}) {
     {
       name: 'history_search',
       description:
-        `按内容检索当前工作区的流水日志（${settings.dir}/<日期>.md）：只匹配条目正文（每行“[时间] ”之后的一句话摘要），日期标题和手写行不参与；默认忽略大小写，regex:true 时把 query 当 JS 正则。结果按日期倒序分组（sort:'oldest' 时整体改为正序），单次最多返回 ${settings.searchLimit} 条，超过时 totalHits 仍是真实命中数；每条默认只显示前 ${settings.maxChars} 字，full:true 不截断、返回完整正文。默认回看最近 ${settings.searchDays} 天，更早的日期用 from 指定；扫描行数超过上限会提前停止并标记 truncated.scan。不会创建或修改文件。查某天或某个时间段有哪些记录请用 history_read，只看有哪些日志文件请用 history_list。`,
+        `按内容检索当前工作区的流水日志（${settings.dir}/<日期>.md）：只匹配条目正文（每行“[时间] ”之后的一句话摘要），日期标题和手写行不参与；默认忽略大小写，regex:true 时把 query 当 JS 正则。结果按日期倒序分组（sort:'oldest' 时整体改为正序），单次最多返回 ${settings.searchLimit} 条，超过时 totalHits 仍是真实命中数；每条默认只显示前 ${settings.maxChars} 字，full:true 不截断、返回完整正文。默认回看最近 ${settings.searchDays} 天，更早的日期用 from 指定；扫描行数超过上限或耗时超过 5 秒会提前停止，并在 truncated.scan/scans 里标记原因；regex:true 时含嵌套量词、交替重复等危险构造的正则会被拒绝（EINVAL）。不会创建或修改文件。查某天或某个时间段有哪些记录请用 history_read，只看有哪些日志文件请用 history_list。`,
       parameters: {
         type: 'object',
         properties: {
           query: { type: 'string', description: '要检索的关键词，1–200 字；regex:true 时按 JS 正则解释' },
-          regex: { type: 'boolean', description: '可选，true = query 按正则解释（仍受 ignoreCase 影响）；编译失败返回 EINVAL' },
+          regex: { type: 'boolean', description: '可选，true = query 按正则解释（仍受 ignoreCase 影响）；编译失败或含危险构造（嵌套量词/交替重复）返回 EINVAL' },
           ignoreCase: { type: 'boolean', description: '可选，默认 true = 忽略大小写' },
           from: { type: 'string', description: '可选，起始日期 YYYY-MM-DD（含）；省略时默认回看 searchDays 天' },
           to: { type: 'string', description: '可选，结束日期 YYYY-MM-DD（含）' },
@@ -3120,7 +3503,7 @@ export function apply(ctx, config = {}) {
     : !retireRegistered
       ? '，<historylogs> 注入已开，但 session/event 监听注册失败（旧块不会退休）'
       : settings.historiesInjectionEnabled
-        ? '，已开启 <historylogs> 注入（每轮在最新位置注入一份，旧块以空 developer 退休）'
+        ? '，已开启 <historylogs> 注入（有新输入时在最新位置注入一份，旧块以空 developer 退休）'
         : '，未开启 <historylogs> 自动注入（只退休旧块，不注入）'
   log.info?.(
     `dsh-history-log: 已注册 ${tools.length} 个工具，目录 ${settings.dir}，时间格式 ${settings.timeFormat.text}，时区 ${settings.timezone}`
@@ -3147,6 +3530,47 @@ export function __stateSizes() {
 }
 
 /**
+ * 重置全部模块级状态（仅测试用）。
+ *
+ * 模块级状态是本插件的有意设计：配置修改会 dispose 并重新 apply，新实例必须
+ * 延续宿主能力判定（messageDecisionMode）与当前 turn 的注入状态。测试需要在
+ * 同一个模块实例里隔离用例时，调用这里把状态恢复到刚加载的形态。
+ *
+ * injectionTurnStateRegistry **不重建**：旧注册仍会回调已废弃的计数，重建反而
+ * 制造第二套计数源；现有的 Math.max(0, …) 已能兜底。3 个 WeakMap 与
+ * inputStateBySession 直接换新实例（旧 key 自然可回收）。
+ * @internal
+ */
+export function __resetState() {
+  oldSectionNoticeSent = false
+  locks.clear()
+  stats.clear()
+  blockCache.clear()
+  warnedOnce.clear()
+  lastSync.at = 0
+  lastSync.reason = 'never'
+  lastSync.length = 0
+  lastSync.injected = null
+  lastSync.seq = null
+  injectionTurnState = new WeakMap()
+  injectionTurnStateLive = 0
+  messageDecisionMode = 'unknown'
+  pendingBySession = new WeakMap()
+  openBySession = new WeakMap()
+  inputStateBySession = new WeakMap()
+  lastInput.inputSeq = -1
+  lastInput.injectedSeq = -1
+  lastInput.inputVersion = 0
+  lastInput.injectedVersion = 0
+  lastInput.claims = 0
+  lastInput.claimInputs = 0
+  lastRetire.at = 0
+  lastRetire.count = 0
+  lastRetire.seqs = []
+  lastAdmittedSeq = null
+}
+
+/**
  * `<historylogs>` diagnostics for `test/probe-session-inject.mjs` /
  * `test/probe-historys.mjs` (same contract as
  * `__stateSizes`: read-only, never called by the host).
@@ -3169,5 +3593,15 @@ export function __historyState() {
     retired: lastRetire.count,
     retiredSeqs: lastRetire.seqs.slice(),
     retiredAt: lastRetire.at,
+    /* 注入输入闸的读数：per-session WeakMap 无法枚举，这里只给「最后处理过的
+     * 会话」的基线，取舍与上面的 admitted 相同。闸门按 inputVersion/injectedVersion
+     * 判定（claim 发生在 append 之前，没有 surface seq）；inputSeq/injectedSeq 是
+     * surface 侧诊断（落盘输入事件的 seq）。 */
+    inputSeq: lastInput.inputSeq,
+    injectedSeq: lastInput.injectedSeq,
+    inputVersion: lastInput.inputVersion,
+    injectedVersion: lastInput.injectedVersion,
+    claims: lastInput.claims,
+    claimInputs: lastInput.claimInputs,
   }
 }

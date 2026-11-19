@@ -184,6 +184,7 @@ for (let index = 1; index <= Number(count); index += 1) {
   assert.equal(lines.filter((line) => body(line).startsWith('甲-')).length, 8)
   assert.equal(lines.filter((line) => body(line).startsWith('乙-')).length, 8)
   assert.equal(lines.filter((line) => line.includes('残留锁应被抢走')).length, 1)
+  await assert.rejects(stat(lockPath), '并发写完成后不得留下 .lock（先 close 再 unlink）')
   await rm(root, { recursive: true, force: true })
   ok(`L2 <file>.lock：残留锁被抢、占用锁 3s 后 ELOCK、两进程 17 行无交错`)
 }
@@ -268,24 +269,25 @@ for (let index = 1; index <= Number(count); index += 1) {
     '[09:01]  双空格行',
     '[20:41:07] 标准格式',
     '[20.41.07] 点分隔',
+    '[20/41/07] 斜杠分隔',
     '[99:00] 非法小时',
     '随便一行没有时间',
     '',
   ].join('\n'), 'utf8')
 
   const all = await call(tools, 'history_read', { date: day })
-  assert.equal(all.entries, 5, `应计入 5 条（含无空格/一位分钟/双空格/点分隔）：${all.entries}`)
-  assert.equal(all.returned, 5)
+  assert.equal(all.entries, 6, `应计入 6 条（含无空格/一位分钟/双空格/点分隔/斜杠分隔）：${all.entries}`)
+  assert.equal(all.returned, 6)
 
   const narrow = await call(tools, 'history_read', { date: day, from: '09:02', to: '09:02' })
   assert.equal(narrow.matched, 1, `一位分钟条目也要能按区间筛到：${JSON.stringify(narrow.content)}`)
   assert.equal(narrow.content, '[9:2] 一位分钟')
 
-  // `[20:41:07]` and `[20.41.07]` are the same instant, so both must match
+  // `[20:41:07]`、`[20.41.07]` 与 `[20/41/07]` 是同一时刻，三条都必须命中。
   const dotted = await call(tools, 'history_read', { date: day, from: '20:41:07', to: '20:41:07' })
-  assert.equal(dotted.matched, 2)
+  assert.equal(dotted.matched, 3)
   await rm(root, { recursive: true, force: true })
-  ok('L5 `]` 后无空格、1 位分钟/小时、点分隔都能计数并参与区间筛选')
+  ok('L5 `]` 后无空格、1 位分钟/小时、点/斜杠分隔都能计数并参与区间筛选')
 }
 
 /* ----------------------------------------------------- L6 ENOTDIR 明确报错 */

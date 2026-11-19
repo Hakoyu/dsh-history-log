@@ -14,7 +14,7 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 [20:41:07] 用户要什么 + 结果
 ```
 
-时间默认 `HH:MM:SS`（可配置，见「配置」）；新文件自动带标题行；并发写同一文件时按文件串行（不会交错）。一回合可以写多条，工具不会把同一回合的多次调用合并。
+时间默认 `HH:MM:SS`（可配置，分隔符支持 `:`、`.`、`-`、`_`、`/` 与空格，见「配置」）；新文件自动带标题行；并发写同一文件时按文件串行（不会交错）。一回合可以写多条，工具不会把同一回合的多次调用合并。
 
 ## 工具
 
@@ -79,7 +79,7 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `query` | string | 必填 | 检索词，1–200 字；空串或超长返回 `EINVAL` |
-| `regex` | boolean | `false` | `true` = 当 JS 正则（仍受 `ignoreCase` 影响）；编译失败 `EINVAL` |
+| `regex` | boolean | `false` | `true` = 当 JS 正则（仍受 `ignoreCase` 影响）；编译失败或命中危险构造（如 `(a+)+`）返回 `EINVAL` |
 | `ignoreCase` | boolean | `true` | 忽略大小写 |
 | `from` / `to` | string | 无 | 日期范围 `YYYY-MM-DD`，含端点；非法或起点晚于终点 `EINVAL` |
 | `limit` | number | `search.limit`（20）| 1–200；越界直接报错（不会夹到端点） |
@@ -88,8 +88,17 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 
 只匹配条目正文（`[时间]` 之后那句话）：`# 日期` 标题行与手写行不参与，也不出现在结果里。
 返回 `hits`（`date`、`line`、`hour`、`minute`、`second`、`summary`）、`totalHits`（扫描范围内
-真实命中数，不受 `limit` 影响）、`returned`（本次返回条数）、`truncated.{rows,scan}`、
+真实命中数，不受 `limit` 影响）、`returned`（本次返回条数）、`truncated.{rows,scan}`、`scans`、
 `daysScanned` 与 `content`。不会创建或修改文件。
+
+`regex: true` 只接受简单正则：分组内含 `+` / `*` / `{n,}` 且分组外又跟量词（如 `(a+)+`）、
+分组内交替后跟量词（如 `(a|a)*`）与连续量词（`**` / `*+` / `+*` 等）都会 `EINVAL`，
+提示改用关键词或简化正则——这是零依赖的静态拒绝，不做回溯隔离；括号失衡等其余非法写法
+仍由 `RegExp` 编译报错兜底。
+
+单次调用最多扫 **5 秒**（内置预算，不可配置）。撞上预算、`search.maxLines` 或默认天数
+窗口时，`truncated.scan` 取实际中止原因（`budget` / `lines` / `days`），顶层 `scans`
+数组完整列出同时发生的截断；文本提示分别说明是窗口、行数还是耗时预算。
 
 ### history_status
 
@@ -106,7 +115,7 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
       config:
         dir: .historylogs        # 相对工作区，必须落在工作区内
         timezone: Asia/Shanghai  # 写错回退系统时区并 warn
-        timeFormat: HH:MM:SS     # 写错回退 HH:MM:SS 并 warn
+        timeFormat: HH:MM:SS     # 分隔符含 /（如 HH/MM/SS）；写错回退 HH:MM:SS 并 warn
         maxChars: 100            # 读取时每条显示上限（写入不截断）
         readEntries: 30          # 单日读取默认 tail、多日视图总上限
         recentEntries: 10        # 多日视图至少展示多少条
@@ -115,7 +124,7 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
         guard: true              # 拒绝疑似密码/token/隐私的摘要
         allowSubagents: false    # 允许子代理使用本插件；默认关闭
         search: { limit: 20, days: 30, maxLines: 200000 }
-        historiesInjection: { enabled: false }  # 自动历史注入（默认关闭）
+        historiesInjection: { enabled: true }   # 自动历史注入（默认开启，有新输入才注入）
         # workspace: ""         # 固定工作区，留空跟随会话
 ```
 
@@ -124,7 +133,7 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 | `workspace` | `""` | 固定工作区；留空跟随会话目录（见「工作区」） |
 | `dir` | `.historylogs` | 日志目录，相对工作区；绝对路径必须落在工作区内 |
 | `timezone` | `Asia/Shanghai` | IANA 时区；写错回退系统时区并 warn |
-| `timeFormat` | `HH:MM:SS` | `HH`/`MM`/`SS`，分隔符可换；写错回退默认并 warn |
+| `timeFormat` | `HH:MM:SS` | `HH`/`MM`/`SS`，分隔符可用 `:`、`.`、`-`、`_`、`/` 或空格；写错回退默认并 warn |
 | `maxChars` | `100` | 1–4000；读取时每条显示上限，写入不截断 |
 | `readEntries` | `30` | 1–1000；单日读取默认 `tail`、多日视图总上限 |
 | `recentEntries` | `10` | 1–200；多日视图至少展示的条数 |
@@ -132,12 +141,31 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 | `listLimit` | `30` | 1–500；`history_list` 默认条数 |
 | `guard` | `true` | 拒绝疑似密码 / token / 隐私的摘要（显式 `false` 才关） |
 | `allowSubagents` | `false` | 严格 `true` 才放行子代理；默认子代理看不到这 5 个工具 |
-| `search.limit` / `days` / `maxLines` | `20` / `30` / `200000` | 1–200 / 1–3650 / 1000–2000000；返回条数上限 / 回看天数 / 扫描行数上限 |
-| `historiesInjection.enabled` / `entries` / `days` / `maxChars` | `false` / `10` / `7` / `4000` | 自动历史注入：打开后每个用户轮次注入一份 `<historylogs>`；1–200 条 / 1–90 天 / 整段 200–20000 字符（详见 [DEVELOPMENT.md](DEVELOPMENT.md)） |
+| `search.limit` / `days` / `maxLines` | `20` / `30` / `200000` | 1–200 / 1–3650 / 1000–2000000；返回条数上限 / 回看天数 / 扫描行数上限；另有内置 5s 扫描预算（常量，不可配） |
+| `historiesInjection.enabled` / `entries` / `days` / `maxChars` | `true` / `10` / `7` / `4000` | 自动历史注入（默认开启）：有新输入的用户轮次注入一份 `<historylogs>`，同一轮输入未变不重复注入，开启注入时没有新输入不注入也不退休；1–200 条 / 1–90 天 / 整段 200–20000 字符（详见 [DEVELOPMENT.md](DEVELOPMENT.md)） |
 
 旧配置键 `historys` 仍可读：缺少 `historiesInjection` 时按旧键生效，并 warn 一条提示迁移（`historys 已改名为 historiesInjection，请更新配置`）；设置面板与端点写入只落新键。
 
 数值项一律收敛到合法区间；非法 `timezone` / `timeFormat` 回退默认并 warn，不会让插件加载失败；改完 `cordis.patch.yml` 或 `index.js` 后需重新安装 / 重启 DSH 才生效。
+
+## 自动历史注入
+
+`historiesInjection.enabled` 默认 **`true`**（0.7.1 起；0.7.0 及更早默认不注入）。开启后插件在
+`agent/pre-step` 把最近的多日视图渲染成一条 `user` 消息，由宿主写入**本轮请求的最新位置**，
+界面显示为「上下文注入」；上一份在同一模型步骤内被空 `developer` 节点顶替退休，不占上下文。
+提示词是固定英文，块正文与 `history_read` 共用同一套渲染。
+
+**有新输入才注入**：只有当前轮次出现真实输入才注入——用户提问（`user`）、队友消息
+（`agent-teams`）、子代理结束（`subagent-settled`）、后台任务通知（`tool-jobs`）、其它
+agent 的 relay（`agent-message`）、定时任务（`schedule`）与 `webhook`。白名单之外的
+`user/message`（时间上下文、mnemon 记忆快照、技能目录、本插件自己的注入等）一律不算输入。
+开启注入时（默认），没有新输入的轮次（自动续轮、纯上下文刷新）**既不注入、也不退休
+旧块**；同一轮里输入没变不重复注入，输入变了（用户中途插话、队友来消息）才会再注入一次；
+渲染正文与存活块逐字相同也跳过（内容签名）。关闭注入后保持旧语义：换轮或检测到输入时
+只退休旧块、不注入。
+
+有输入但关闭开关或渲染为空时不注入，旧块仍会退休清空；条数 / 天数 / 整段字符上限见
+`historiesInjection.*`。判定顺序与实现细节见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
 ## 工作区
 
@@ -145,6 +173,18 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 （用户中途 `cd` 也跟随）→ `DSH_WORKSPACE` → `process.cwd()`。配置的 `workspace` 必须是
 已存在的目录：不存在或不是目录时五个工具一致返回 `ok: false` + `error.message`，不建目录、
 不落盘，也不会在别处生成新日志树；目录合法时才在它下面创建 `.historylogs/`。
+
+## 自测
+
+```bash
+npm test            # = node test/run-all.mjs：逐个跑 test/*.mjs 并汇总，任一失败退出 1
+node --check index.js
+node --check client.js
+```
+
+新增探针放进 `test/` 即被 `npm test` 自动收录。`probe-client*` 三项需要 React（宿主
+`app/node_modules` 或仓库根的 `.tools/react-harness`）；没有 React 时打印 `SKIP` 并以 0
+退出，不会伪报通过。
 
 ## 安装 / 更新
 

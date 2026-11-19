@@ -242,16 +242,25 @@ function ok(label) {
   }
 
   /**
-   * 跑一步 pre-step，返回本插件追加的消息（从 decision.messages 读；
-   * 兜底通道另看 session 表面）。
+   * 按真实宿主顺序跑一步 pre-step（输入先 claim），返回本插件追加的消息
+   * （从 decision.messages 读；兜底通道另看 session 表面）。
    */
+  let inputCounter = 0
   const injectOnce = async (session) => {
+    const claimed = typeof session.append === 'function'
+      ? [{
+        id: 'input-' + (++inputCounter),
+        role: 'user',
+        content: [{ type: 'text', text: '本轮用户输入' }],
+        source: { kind: 'user' },
+      }]
+      : []
     const controller = new AbortController()
     const decision = await entry.handler(
       {
         turn: 1,
         step: 1,
-        messages: [],
+        messages: claimed,
         signal: controller.signal,
         agent: {
           id: 'agent-probe',
@@ -259,7 +268,7 @@ function ok(label) {
           ...(session?.options === undefined ? {} : { options: session.options }),
         },
       },
-      async () => ({ kind: 'enter', messages: [] }),
+      async () => ({ kind: 'enter', messages: [...claimed] }),
     )
     const fromDecision = (decision?.messages ?? []).filter(
       (message) => message?.source?.kind === 'dsh-history-log' && message?.source?.form === 'recall',

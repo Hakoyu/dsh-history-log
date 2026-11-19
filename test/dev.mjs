@@ -174,19 +174,34 @@ function fakeSession(root, options = {}) {
 }
 
 /**
- * Drive one `agent/pre-step` pass, returning the text the host would admit for
- * this step (or ''). The block is one extra entry of `decision.messages` — the
- * host writes it, the plugin does not append. With `messages` omitted from the
- * payload, the fallback appends to the session surface instead.
+ * 按真实宿主顺序跑一次 `agent/pre-step`：输入先 claim（只出现在
+ * payload.messages），next() 的 decision.messages 带着它；返回插件块文本
+ * （没有注入时为 ''）。`noDecisionMessages` 模拟不提供 messages 的 L1 宿主，
+ * 此时输入只能先落盘、再经 session/event 对账（兼容路径）。
  */
 async function injected(handlers, session, { noDecisionMessages = false } = {}) {
   const entry = handlers.find((item) => item.name === 'agent/pre-step')
   if (entry === undefined) return ''
+  const claimed = []
+  if (typeof session.append === 'function') {
+    const message = {
+      id: 'input-' + session.seq,
+      role: 'user',
+      content: [{ type: 'text', text: '本轮用户输入' }],
+      source: { kind: 'user' },
+    }
+    if (noDecisionMessages) {
+      const event = session.append('user/message', message, { surfaceOp: 'append' })
+      handlers.find((item) => item.name === 'session/event')?.handler(session, event)
+    } else {
+      claimed.push(message)
+    }
+  }
   const controller = new AbortController()
   const payload = {
     turn: 1,
     step: 1,
-    messages: [],
+    messages: claimed,
     signal: controller.signal,
     agent: {
       id: 'agent-test',
@@ -195,7 +210,7 @@ async function injected(handlers, session, { noDecisionMessages = false } = {}) 
     },
   }
   if (noDecisionMessages) delete payload.messages
-  const decision = await entry.handler(payload, async () => ({ kind: 'enter', messages: [] }))
+  const decision = await entry.handler(payload, async () => ({ kind: 'enter', messages: [...claimed] }))
   const message = (decision?.messages ?? [])
     .filter((candidate) => candidate?.source?.kind === 'dsh-history-log'
       && candidate?.source?.form === 'recall')
@@ -309,7 +324,7 @@ console.log('schema: 5 tools declare no workspace parameter')
 /* 0. the skill rules ship in the history_add description; nothing touches systemPrompt */
 assert.equal(contexts.length, 0, '默认不再向 systemPrompt 注册任何上下文')
 assert.deepEqual(handlers.map((item) => item.name), ['agent/pre-step', 'session/event'],
-  '默认关闭也挂 pre-step（只诊断，不写事件）+ session/event（退休旧块）')
+  '默认开启也挂 pre-step（有新输入才注入）+ session/event（退休旧块）')
 assert.equal(handlers[0].options?.global, true)
 const addDescription = tools.get('history_add').description ?? ''
 assert.match(addDescription, /history_add|每个用户回合至少调用一次/)

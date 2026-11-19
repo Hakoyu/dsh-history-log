@@ -7,7 +7,7 @@
       config:
         dir: .historylogs
         timezone: Asia/Shanghai
-        timeFormat: HH:MM:SS  # 记录时间格式：HH/MM/SS，分隔符 : . - _ / 或空格
+        timeFormat: HH:MM:SS  # 记录时间格式：HH/MM/SS，分隔符支持 : . - _ / 与空格（如 HH/MM/SS）
         maxChars: 100         # 读取时每条显示的字数上限（写入不截断；history_read full:true 看全文）
         readEntries: 30      # 单日 tail 默认值、多日视图总上限
         recentEntries: 10     # 多日视图至少展示多少条
@@ -16,12 +16,13 @@
         guard: true      # 拒绝疑似密码/token/隐私的摘要
         # 子代理访问开关：默认 false 时子代理看不到这 5 个工具；只有严格 true 才放行（字符串 "true" 仍禁用）。
         allowSubagents: false
-        # history_search：只扫最近 days 天的日期文件（显式 from 覆盖窗口），最多返回 limit 条（totalHits 是扫描内真实命中数），超 maxLines 提前停并标 truncated.scan。
+        # history_search：只扫最近 days 天的日期文件（显式 from 覆盖窗口），最多返回 limit 条（totalHits 是扫描内真实命中数），超 maxLines 提前停并标 truncated.scan；regex 有静态危险构造拒绝（如 (a+)+）与 5s 扫描预算（truncated.scan='budget'）。
         search:
           limit: 20         # 单次返回条数上限（1–200）
           days: 30          # 默认回看天数（1–3650）；更早的日期用 from 指定
           maxLines: 200000  # 单次扫描行数上限（1000–2000000）
-        # 自动历史注入（默认关闭）：把最近的多日视图作为一条 <historylogs> 块注入本轮。
+        # 自动历史注入（默认开启）：有新输入的用户轮次把最近的多日视图作为一条 <historylogs>
+        # 块注入本轮；同一轮输入未变不重复注入，没有新输入时不注入也不退休旧块。
         historiesInjection:
           enabled: true
           entries: 10      # 至少展示多少条（同时是尾截断上限）

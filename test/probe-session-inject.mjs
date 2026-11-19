@@ -16,14 +16,20 @@
  *      unloadable, which is why the retirement is not written from
  *      `agent/pre-step`).
  *
- * The fake session below mirrors the host exactly where it matters: the
- * protected `system/message` head, `append(type, data, opts)` with the
- * `surfaceOp` / `sourceEventSeqs` contract, **post-commit** `session/event`
- * emission to the registered listeners, and `surface.nodes` / `eventAt(seq)`.
- * `runStep` replays the host order
- * `turn/start -> step/start -> decision.messages -> step/end -> turn/end` and
- * flushes microtasks where the host awaits, so the retirement is observed in
- * the same window the real host gives it.
+ * 真实宿主顺序（dsh-agent-loop agent.ts: inbox.claim → agent/pre-step →
+ * step/start → session.append('user/message')）必须由夹具如实回放：
+ *
+ *   - 本轮的输入先由宿主 claim，只出现在 `agent/pre-step` 的
+ *     `payload.messages` 里，pre-step 之前**不**落盘；
+ *   - 插件把 `<historylogs>` 块追加到 `next()` 返回的 messages 末尾；
+ *   - 宿主在 `step/start` 之后才把 decision.messages 逐条 append 为
+ *     `user/message`（claimed 输入在前、插件块在后）。
+ *
+ * 夹具因此建模：protected `system/message` head、`append(type, data, opts)`
+ * 的 `surfaceOp` / `sourceEventSeqs` 契约、**post-commit** `session/event`
+ * 分发，以及 `surface.nodes` / `eventAt(seq)`。`runStep` 按
+ * `turn/start -> step/start -> decision.messages -> step/end -> turn/end` 回放，
+ * 并在宿主 await 的位置 flush 微任务，让退休发生在真实窗口内。
  *
  * Blocks that make the plugin downgrade (a host that ignores messages / a failed
  * L3 probe) load a fresh copy of `index.js` through a cache-busting query:
@@ -247,16 +253,20 @@ const flushMicrotasks = async () => {
   await Promise.resolve()
 }
 
-/** Run one `agent/pre-step` pass without modelling the rest of the host. */
+/**
+ * 跑一次 `agent/pre-step`：claimed 输入只放在 payload.messages 里（真实宿主
+ * 此时还没落盘），next() 返回的 decision.messages 也带着它们。
+ */
 async function preStep(host, session, options = {}) {
   const handlers = Array.isArray(host) ? host : host.handlers
   const entry = handlers.find((handler) => handler.name === 'agent/pre-step')
   assert.ok(entry, 'agent/pre-step listener must be registered')
   const controller = options.controller ?? new AbortController()
+  const claimed = options.claimed ?? []
   const payload = {
     turn: options.turn ?? 1,
     step: options.stepNumber ?? 1,
-    messages: [],
+    messages: claimed,
     signal: controller.signal,
     agent: {
       id: 'agent-inject',
@@ -266,14 +276,15 @@ async function preStep(host, session, options = {}) {
   }
   if (options.omitMessages === true) delete payload.messages
   if (options.omitTurn === true) delete payload.turn
-  const decision = options.decision ?? { kind: 'enter', messages: [] }
+  // 真实宿主 next() 先返回 claimed 输入，插件块追加在其后。
+  const decision = options.decision ?? { kind: 'enter', messages: [...claimed] }
   return entry.handler(payload, async () => decision)
 }
 
 /**
- * Replay one host step: pre-step, then the host's own order
- * `turn/start -> step/start -> decision.messages (append) -> step/end -> turn/end`,
- * flushing microtasks exactly where the host awaits.
+ * 回放一个真实宿主 step：`turn/start -> pre-step(claim) -> step/start ->
+ * decision.messages(claimed 输入 + 插件块) append -> step/end -> turn/end`，
+ * 在宿主 await 的位置 flush 微任务。
  */
 async function runStep(host, session, options = {}) {
   const turn = options.turn ?? 1
@@ -281,9 +292,12 @@ async function runStep(host, session, options = {}) {
   // The controller must be the one pre-step saw, so aborting really reaches
   // pending.signal (that is how the plugin tells a cancellation apart).
   const controller = options.controller ?? new AbortController()
+  // 真实宿主先开 turn（turn/start），再 claim 输入并跑 pre-step。
+  if (options.dryRun !== true && options.turnStart !== false && options.decision?.kind !== 'reject') {
+    session.append('turn/start', { turn })
+  }
   const decision = await preStep(host, session, { ...options, turn, stepNumber, controller })
   if (options.dryRun === true || decision?.kind !== 'enter') return decision
-  if (options.turnStart !== false) session.append('turn/start', { turn })
   session.append('step/start', { turn, step: stepNumber })
   await flushMicrotasks()
   if (options.inStepSystem === true) {
@@ -335,6 +349,31 @@ const injected = (decision) => (decision?.messages ?? []).filter(
   (message) => message?.source?.kind === SOURCE.kind && message?.source?.form === 'recall',
 )
 
+/**
+ * 构造一条「claimed」输入消息：真实宿主在 pre-step 前 claim 它、尚未落盘，
+ * 所以它只经 payload.messages 进入插件，随后由宿主在 step/start 之后 append。
+ */
+let inputCounter = 0
+function claimInput(kind = 'user', text = '本轮用户输入', id) {
+  inputCounter += 1
+  return {
+    id: id ?? 'input-' + inputCounter,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind },
+  }
+}
+
+/**
+ * 旧契约兼容：宿主不提供 payload.messages（L1 降级用例）时，输入只能先落盘
+ * 再经 session/event 对账。真实宿主路径不使用这个 helper。
+ */
+function seedLegacyInput(session, kind = 'user', text = '本轮用户输入') {
+  const message = claimInput(kind, text)
+  session.append('user/message', message, { surfaceOp: 'append' })
+  return message
+}
+
 /** Every `developer/message` in the log, oldest first. */
 const developerEvents = (session) => allEvents(session).filter((event) => event?.type === 'developer/message')
 
@@ -385,7 +424,7 @@ function assertNoOutOfStepDeveloper(session) {
   }
 }
 
-/* ---------------------------- 1. registration shape / default off */
+/* ------------------- 1. registration shape / default on, no input */
 
 {
   const { root, handlers, warns } = await boot({}, {})
@@ -399,14 +438,14 @@ function assertNoOutOfStepDeveloper(session) {
   const session = fakeSession('session-default', root)
   const before = session.seq
   const decision = await runStep({ handlers }, session)
-  assert.deepEqual(decision, { kind: 'enter', messages: [] }, '默认关闭时不追加任何消息')
-  assert.equal(live(session).length, 0, '默认关闭时不得注入')
+  assert.deepEqual(decision, { kind: 'enter', messages: [] }, '本轮没有新输入时不追加任何消息')
+  assert.equal(live(session).length, 0, '本轮没有新输入时不得注入')
   assert.deepEqual(developerEvents(session), [], '没有旧块可退休时不写 developer/message')
   assert.equal(session.seq, before + 4, '只留下宿主自己的 turn/start、step/start、step/end、turn/end')
-  assert.equal(__historyState().reason, 'disabled')
-  assert.equal(__historyState().mode, 'unknown', '关闭时不必判定宿主能力')
+  assert.equal(__historyState().reason, 'no-new-input', '默认开启时也要求「有新输入才注入」')
+  assert.equal(__historyState().mode, 'unknown', '没有走到宿主能力判定')
   await rm(root, { recursive: true, force: true })
-  ok('默认关闭也挂 pre-step + session/event（都 global），不注入、不写 developer、零 warning')
+  ok('默认开启也挂 pre-step + session/event（都 global）；本轮无输入 → 不注入、不写 developer、零 warning')
 }
 
 /* ------------------- 2. first turn: one message in decision.messages */
@@ -416,7 +455,8 @@ function assertNoOutOfStepDeveloper(session) {
   const session = fakeSession('session-first', root)
   await call(tools, session, 'history_add', { text: '第一轮写下的记录', time: '09:01:00' })
 
-  const decision = await runStep({ handlers }, session)
+  // 真实时序：输入先 claim（payload.messages），step/start 后才落盘。
+  const decision = await runStep({ handlers }, session, { claimed: [claimInput()] })
   assert.equal(decision.kind, 'enter')
   const ours = injected(decision)
   assert.equal(ours.length, 1, '决策里恰好追加一条 history-log 消息')
@@ -441,9 +481,10 @@ function assertNoOutOfStepDeveloper(session) {
   assert.equal(blocks[0].surfaceOp, 'append', '宿主用 append 落盘（所以 Chat 界面可见）')
   assert.equal(blocks[0].data.id, message.id, 'id 原样保留（L3 探针与去重都靠它）')
   assert.equal(textOf(blocks[0]), text, '块文本一字不改')
-  assert.equal(session.surface.nodes.length, 2, '表面 = 系统头 + 注入')
+  assert.equal(session.surface.nodes.length, 3, '表面 = 系统头 + 本轮输入 + 注入')
   assert.equal(session.eventAt(session.surface.nodes[0]).type, 'system/message', '系统头仍是首节点')
-  assert.equal(session.surface.nodes[1], blocks[0].seq, '注入紧随其后')
+  assert.equal(session.eventAt(session.surface.nodes[1]).data.source.kind, 'user', '真实输入在注入之前')
+  assert.equal(session.surface.nodes[2], blocks[0].seq, '注入紧随其后')
 
   const state = __historyState()
   assert.equal(state.reason, 'injected')
@@ -468,19 +509,22 @@ function assertNoOutOfStepDeveloper(session) {
     content: [{ type: 'text', text: '用户本轮的问题' }],
     source: { kind: 'user' },
   }
+  const claimed = claimInput('user', '宿主 claim 的用户问题')
   const decision = await runStep({ handlers }, session, {
-    decision: { kind: 'enter', messages: [userMessage], startsRequestSeries: true },
+    claimed: [claimed],
+    decision: { kind: 'enter', messages: [claimed, userMessage], startsRequestSeries: true },
   })
-  assert.equal(decision.messages.length, 2, '追加而非覆盖：宿主的用户消息仍在')
-  assert.equal(decision.messages[0], userMessage, '原元素保持同一对象')
+  assert.equal(decision.messages.length, 3, 'claim 输入 + 宿主的用户消息 + 插件注入')
+  assert.equal(decision.messages[1], userMessage, '原元素保持同一对象')
   assert.equal(decision.startsRequestSeries, true, 'startsRequestSeries 原样带过去')
   assert.deepEqual(injected(decision).length, 1)
 
   const surface = surfaceEvents(session)
-  assert.equal(surface.length, 3, '系统头 + 用户消息 + 注入')
+  assert.equal(surface.length, 4, '系统头 + 真实输入 + 宿主消息 + 注入')
   assert.equal(surface[1].data.source.kind, 'user')
-  assert.equal(surface[2].data.source.kind, 'dsh-history-log')
-  assert.ok(surface[2].seq > surface[1].seq, '注入位于本轮用户消息之后、请求末尾')
+  assert.equal(surface[2].data.source.kind, 'user')
+  assert.equal(surface[3].data.source.kind, 'dsh-history-log')
+  assert.ok(surface[3].seq > surface[2].seq, '注入位于本轮用户消息之后、请求末尾')
   assertNoOutOfStepDeveloper(session)
   await rm(root, { recursive: true, force: true })
   ok('next() 已返回的消息一条不丢：注入追加在其后（请求的最新位置）')
@@ -492,7 +536,7 @@ function assertNoOutOfStepDeveloper(session) {
   const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-same-turn', root)
   await call(tools, session, 'history_add', { text: '同轮多步', time: '09:03:00' })
-  await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
   const firstSeq = live(session)[0].seq
   const eventsAfterFirst = session.seq
 
@@ -520,12 +564,12 @@ function assertNoOutOfStepDeveloper(session) {
   const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-turn-change', root)
   await call(tools, session, 'history_add', { text: '第一版内容', time: '09:04:00' })
-  await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
   const firstSeq = session.surface.nodes.at(-1)
   const firstText = textOf(session.eventAt(firstSeq))
 
   await call(tools, session, 'history_add', { text: '第二版新增记录', time: '09:05:00' })
-  const decision = await runStep({ handlers }, session, { turn: 2, stepNumber: 1 })
+  const decision = await runStep({ handlers }, session, { turn: 2, stepNumber: 1, claimed: [claimInput()] })
   const secondText = textOf(injected(decision)[0])
   assert.match(secondText, /第二版新增记录/)
 
@@ -581,10 +625,11 @@ function assertNoOutOfStepDeveloper(session) {
     source: RECALL,
   }, { surfaceOp: 'append' }))
   const before = session.seq
+  const claimed = claimInput()
 
-  const decision = await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
-  assert.deepEqual(decision, { kind: 'enter', messages: [] }, '空渲染不注入')
-  assert.equal(session.seq, before + 4 + 2, '只多了宿主的 4 条 + 2 条退休')
+  const decision = await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimed] })
+  assert.deepEqual(decision, { kind: 'enter', messages: [claimed] }, '空渲染不注入')
+  assert.equal(session.seq, before + 5 + 2, '宿主 turn/step 4 条 + claimed 输入 1 条 + 2 条退休')
   const retirements = developerEvents(session)
   assert.equal(retirements.length, 2, '所有旧块一次性退休（主人要求「清空之前的注入内容」）')
   assert.deepEqual(retirements.map((event) => event.sourceEventSeqs), [[stale[0].seq], [stale[1].seq]])
@@ -607,7 +652,7 @@ function assertNoOutOfStepDeveloper(session) {
     const enabledHost = fakeHost(root, { session })
     apply(enabledHost.ctx, { historiesInjection: { enabled: true } })
     await call(enabledHost.tools, session, 'history_add', { text: '同轮切换开关', time: '09:06:00' })
-    await runStep(enabledHost, session, { turn: 1, stepNumber: 1 })
+    await runStep(enabledHost, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
     const injectedSeq = live(session)[0].seq
     assert.equal(live(session).length, 1, '先注入一条')
 
@@ -615,8 +660,9 @@ function assertNoOutOfStepDeveloper(session) {
     // same session (module-level turn state still remembers turn 1).
     const disabledHost = fakeHost(root, { session })
     apply(disabledHost.ctx, { historiesInjection: { enabled: false } })
-    const decision = await runStep(disabledHost, session, { turn: 2, stepNumber: 1 })
-    assert.deepEqual(decision, { kind: 'enter', messages: [] }, '关闭开关后不注入')
+    const disabledClaim = claimInput()
+    const decision = await runStep(disabledHost, session, { turn: 2, stepNumber: 1, claimed: [disabledClaim] })
+    assert.deepEqual(decision, { kind: 'enter', messages: [disabledClaim] }, '关闭开关后不注入')
     assert.equal(live(session).length, 0, '关闭开关会清空旧块（PLAN-02 §6.1）')
     const retirements = developerEvents(session)
     assert.equal(retirements.length, 1)
@@ -641,9 +687,10 @@ function assertNoOutOfStepDeveloper(session) {
     content: [{ type: 'text', text: PREFIX + '\n' + OPEN + '\n过期内容\n' + CLOSE }],
     source: RECALL,
   }, { surfaceOp: 'append' })
+  const claimed = claimInput()
 
-  const decision = await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
-  assert.deepEqual(decision, { kind: 'enter', messages: [] }, '空渲染不注入空块')
+  const decision = await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimed] })
+  assert.deepEqual(decision, { kind: 'enter', messages: [claimed] }, '空渲染不注入空块')
   assert.equal(live(session).length, 0, '旧块被清空')
   const retirements = developerEvents(session)
   assert.equal(retirements.length, 1)
@@ -660,11 +707,12 @@ function assertNoOutOfStepDeveloper(session) {
   const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } })
   const session = fakeSession('session-abort', root)
   await call(tools, session, 'history_add', { text: '取消场景', time: '09:07:00' })
+  const claimed = claimInput()
   const controller = new AbortController()
   controller.abort()
   const before = session.seq
-  const decision = await preStep({ handlers }, session, { controller })
-  assert.deepEqual(decision, { kind: 'enter', messages: [] }, 'aborted：决策原样返回')
+  const decision = await preStep({ handlers }, session, { controller, claimed: [claimed] })
+  assert.deepEqual(decision, { kind: 'enter', messages: [claimed] }, 'aborted：决策（含 claimed 输入）原样返回')
   assert.equal(session.seq, before, 'aborted：一行事件都不写')
   assert.deepEqual(developerEvents(session), [])
 
@@ -677,7 +725,7 @@ function assertNoOutOfStepDeveloper(session) {
     source: RECALL,
   }, { surfaceOp: 'append' })
   const lateController = new AbortController()
-  const lateDecision = await preStep({ handlers }, late, { turn: 1, stepNumber: 1, controller: lateController })
+  const lateDecision = await preStep({ handlers }, late, { turn: 1, stepNumber: 1, controller: lateController, claimed: [claimInput()] })
   assert.equal(injected(lateDecision).length, 1, '取消前决策里已有注入')
   lateController.abort()
   late.append('turn/start', { turn: 1 })
@@ -703,7 +751,7 @@ function assertNoOutOfStepDeveloper(session) {
     content: [{ type: 'text', text: PREFIX + '\n' + OPEN + '\n旧\n' + CLOSE }],
     source: RECALL,
   }, { surfaceOp: 'append' })
-  const decision = await preStep({ handlers }, session, { turn: 1, stepNumber: 1 })
+  const decision = await preStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
   assert.equal(injected(decision).length, 1)
 
   // Theoretical race: the microtask only runs after step/end was committed.
@@ -725,6 +773,8 @@ function assertNoOutOfStepDeveloper(session) {
   const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
   const session = fakeSession('session-append', root)
   await call(tools, session, 'history_add', { text: '回退用例', time: '09:08:00' })
+  // L1 宿主不提供 payload.messages：输入只能先落盘、再经 session/event 对账。
+  seedLegacyInput(session)
   const decision = await preStep({ handlers }, session, { omitMessages: true })
   assert.deepEqual(decision, { kind: 'enter', messages: [] }, '不支持 messages 的宿主拿到的决策形状不变（不多字段）')
   const blocks = live(session)
@@ -734,9 +784,12 @@ function assertNoOutOfStepDeveloper(session) {
   assert.equal(plugin.__historyState().mode, 'append')
   assert.equal(warns.filter((line) => line.includes('回退到会话追加')).length, 1, warns.join(' | '))
 
-  // Second turn: the fallback stays, without a second warning.
+  // Second turn: the fallback stays, without a second warning. A new record is
+  // required here — an identical render is now skipped by the content signature.
   const before = blocks[0].seq
-  await runStep({ handlers }, session, { turn: 2, stepNumber: 1 })
+  await call(tools, session, 'history_add', { text: '回退第二版', time: '09:08:30' })
+  seedLegacyInput(session)
+  await preStep({ handlers }, session, { turn: 2, stepNumber: 1, omitMessages: true })
   const after = live(session)
   assert.equal(after.length, 1, 'append 路：同一次 append 里替换旧块')
   assert.deepEqual(after[0].surfaceOp, { op: 'replace', startSeq: before, endSeq: before })
@@ -753,7 +806,10 @@ function assertNoOutOfStepDeveloper(session) {
   const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
   const session = fakeSession('session-append-decision', root)
   await call(tools, session, 'history_add', { text: '决策形状用例', time: '09:09:00' })
-  const decision = await preStep({ handlers }, session, { decision: { kind: 'enter' } })
+  const decision = await preStep({ handlers }, session, {
+    claimed: [claimInput()],
+    decision: { kind: 'enter' },
+  })
   assert.deepEqual(decision, { kind: 'enter' }, 'L2 失败时决策原样返回，不加 messages')
   assert.equal(live(session).length, 1, 'L2 失败同样回退到会话追加')
   assert.equal(plugin.__historyState().mode, 'append')
@@ -764,8 +820,9 @@ function assertNoOutOfStepDeveloper(session) {
   const second = await boot({}, { historiesInjection: { enabled: true } }, plugin2)
   const noTurn = fakeSession('session-append-turn', second.root)
   await call(second.tools, noTurn, 'history_add', { text: 'turn 缺失用例', time: '09:10:00' })
-  const noTurnDecision = await preStep(second.handlers, noTurn, { omitTurn: true })
-  assert.deepEqual(noTurnDecision, { kind: 'enter', messages: [] })
+  const noTurnClaimed = claimInput()
+  const noTurnDecision = await preStep(second.handlers, noTurn, { omitTurn: true, claimed: [noTurnClaimed] })
+  assert.deepEqual(noTurnDecision, { kind: 'enter', messages: [noTurnClaimed] })
   assert.equal(live(noTurn).length, 1, 'turn 缺失：按不支持 messages 的宿主处理，走 append')
   assert.equal(plugin2.__historyState().mode, 'append')
   await rm(second.root, { recursive: true, force: true })
@@ -786,6 +843,7 @@ function assertNoOutOfStepDeveloper(session) {
     stepNumber: 1,
     skipMessages: true,
     reachedModel: true,
+    claimed: [claimInput()],
   })
   assert.equal(injected(decision).length, 1, '我们仍然返回了消息')
   assert.equal(live(session).length, 0, '宿主没有落盘')
@@ -795,8 +853,9 @@ function assertNoOutOfStepDeveloper(session) {
     warns.join(' | '),
   )
 
-  const second = await runStep({ handlers }, session, { turn: 2, stepNumber: 1 })
-  assert.deepEqual(second, { kind: 'enter', messages: [] }, '降级后不再返回消息')
+  const secondClaimed = claimInput()
+  const second = await runStep({ handlers }, session, { turn: 2, stepNumber: 1, claimed: [secondClaimed] })
+  assert.deepEqual(second, { kind: 'enter', messages: [secondClaimed] }, '降级后不再返回消息')
   assert.equal(live(session).length, 1, '下一轮用会话追加补上')
   assert.equal(plugin.__historyState().reason, 'appended')
   await rm(root, { recursive: true, force: true })
@@ -863,7 +922,7 @@ function assertNoOutOfStepDeveloper(session) {
     content: [{ type: 'text', text: PREFIX + '\n' + OPEN + '\n旧\n' + CLOSE }],
     source: RECALL,
   }, { surfaceOp: 'append' })
-  const decision = await preStep({ handlers }, session, { turn: 1, stepNumber: 1 })
+  const decision = await preStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
   assert.equal(injected(decision).length, 1, '注入不受退休失败影响')
   const original = session.append
   session.append = (type, data, opts) => {
@@ -903,7 +962,7 @@ function assertNoOutOfStepDeveloper(session) {
   const session = fakeSession('session-three', root)
   for (const turn of [1, 2, 3]) {
     await call(tools, session, 'history_add', { text: '第 ' + turn + ' 轮记录', time: '10:0' + turn + ':00' })
-    await runStep({ handlers }, session, { turn, stepNumber: 1 })
+    await runStep({ handlers }, session, { turn, stepNumber: 1, claimed: [claimInput('user', '第 ' + turn + ' 轮输入')] })
     const blocks = live(session)
     assert.equal(blocks.length, 1, '第 ' + turn + ' 轮结束：表面恰 1 个 history-log 节点')
     assert.ok(textOf(blocks[0]).includes('第 ' + turn + ' 轮记录'), '第 ' + turn + ' 轮：注入包含最新流水')
@@ -911,7 +970,7 @@ function assertNoOutOfStepDeveloper(session) {
   }
   assert.equal(developerEvents(session).length, 2, '第 2、3 轮各退休上一轮')
   assert.equal(retiredNodes(session).length, 2, '两个退休节点留在表面上（内容为空）')
-  assert.equal(session.surface.nodes.length, 4, '系统头 + 2 个退休节点 + 1 个有效块')
+  assert.equal(session.surface.nodes.length, 7, '系统头 + 3 条真实输入 + 2 个退休节点 + 1 个有效块')
   assert.equal(__historyState().retired, 1, '最后一次退休只涉及上一轮的 1 块')
   assert.deepEqual(warns, [], warns.join(' | '))
   assertNoOutOfStepDeveloper(session)
@@ -927,7 +986,7 @@ function assertNoOutOfStepDeveloper(session) {
   const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
   const session = fakeSession('session-abort-before', root)
   await call(tools, session, 'history_add', { text: '第一轮流水', time: '09:20:00' })
-  await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
   assert.equal(plugin.__historyState().mode, 'messages', '首轮正常落盘 → mode=messages')
 
   // Round 2: pre-step returns the injection, the host commits step/start (the
@@ -940,6 +999,7 @@ function assertNoOutOfStepDeveloper(session) {
     stepNumber: 1,
     controller,
     abortBeforeMessages: true,
+    claimed: [claimInput()],
   })
   assert.equal(injected(decision).length, 1, '决策里仍有注入（宿主只是没走到落盘）')
   assert.equal(live(session).length, 0, '旧块已退休、新块未准入（宿主能力没被证明）')
@@ -953,7 +1013,7 @@ function assertNoOutOfStepDeveloper(session) {
 
   // Round 3: still the new path, and the surface recovers.
   await call(tools, session, 'history_add', { text: '第三轮流水', time: '09:22:00' })
-  await runStep({ handlers }, session, { turn: 3, stepNumber: 1 })
+  await runStep({ handlers }, session, { turn: 3, stepNumber: 1, claimed: [claimInput()] })
   assert.equal(plugin.__historyState().mode, 'messages', '后续轮次仍走新路')
   assert.equal(plugin.__historyState().reason, 'injected')
   assert.equal(live(session).length, 1, '下一轮把块补回来')
@@ -961,8 +1021,14 @@ function assertNoOutOfStepDeveloper(session) {
 
   // Round 4: cancel lands before the retirement microtask (Esc right after
   // step/start): retirement is skipped with a warning, the mode stays new.
+  await call(tools, session, 'history_add', { text: '第四轮流水', time: '09:23:00' })
   const lateController = new AbortController()
-  const lateDecision = await preStep({ handlers }, session, { turn: 4, stepNumber: 1, controller: lateController })
+  const lateDecision = await preStep({ handlers }, session, {
+    turn: 4,
+    stepNumber: 1,
+    controller: lateController,
+    claimed: [claimInput()],
+  })
   assert.equal(injected(lateDecision).length, 1)
   session.append('turn/start', { turn: 4 })
   session.append('step/start', { turn: 4, step: 1 })
@@ -989,7 +1055,7 @@ function assertNoOutOfStepDeveloper(session) {
   const { root, tools, handlers, warns } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
   const session = fakeSession('session-abort-after', root)
   await call(tools, session, 'history_add', { text: '第一轮', time: '09:25:00' })
-  await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
   const firstSeq = live(session)[0].seq
 
   await call(tools, session, 'history_add', { text: '第二轮', time: '09:26:00' })
@@ -999,6 +1065,7 @@ function assertNoOutOfStepDeveloper(session) {
     stepNumber: 1,
     controller,
     abortAfterMessages: true,
+    claimed: [claimInput()],
   })
   assert.equal(plugin.__historyState().mode, 'messages', '已准入的轮次被取消不影响宿主判定')
   assert.equal(plugin.__historyState().admitted, live(session)[0].seq, 'admitted 记录本步落盘 seq')
@@ -1012,7 +1079,7 @@ function assertNoOutOfStepDeveloper(session) {
   )
 
   await call(tools, session, 'history_add', { text: '第三轮', time: '09:27:00' })
-  await runStep({ handlers }, session, { turn: 3, stepNumber: 1 })
+  await runStep({ handlers }, session, { turn: 3, stepNumber: 1, claimed: [claimInput()] })
   assert.equal(plugin.__historyState().reason, 'injected', '下一轮仍是新路')
   assert.equal(live(session).length, 1)
   assertNoOutOfStepDeveloper(session)
@@ -1027,16 +1094,19 @@ function assertNoOutOfStepDeveloper(session) {
   // Fresh session: no protected head yet (surface empty).
   const session = fakeSession('session-in-step-system', root, { systemHead: false })
   await call(tools, session, 'history_add', { text: '同步系统头用例', time: '09:28:00' })
+  // 表面此刻为空：claimed 输入与注入都在同一步的 decision.messages 里落盘。
   const decision = await runStep({ handlers }, session, {
     turn: 1,
     stepNumber: 1,
     inStepSystem: true,
+    claimed: [claimInput()],
   })
   assert.equal(injected(decision).length, 1, '空表面时照常注入（F4 的 headOk 放行）')
   const surface = surfaceEvents(session)
   assert.equal(surface[0].type, 'system/message', '宿主先写 system/message，它仍是表面首节点')
-  assert.equal(surface[1].data.source.kind, SOURCE.kind, '注入紧随系统提示之后')
-  assert.equal(textOf(surface[1]), textOf(injected(decision)[0]))
+  assert.equal(surface[1].data.source.kind, 'user', 'claimed 输入在 step/start 后先落盘')
+  assert.equal(surface[2].data.source.kind, SOURCE.kind, '注入紧随 claimed 输入之后')
+  assert.equal(textOf(surface[2]), textOf(injected(decision)[0]))
   assert.equal(live(session).length, 1)
   assert.equal(__historyState().reason, 'injected')
   assertNoOutOfStepDeveloper(session)
@@ -1059,9 +1129,10 @@ function assertNoOutOfStepDeveloper(session) {
     source: RECALL,
   }, { surfaceOp: 'append' })
   await call(tools, session, 'history_add', { text: '无系统头用例', time: '09:29:00' })
+  const claimed = claimInput()
 
-  const decision = await runStep({ handlers }, session, { turn: 1, stepNumber: 1 })
-  assert.deepEqual(decision, { kind: 'enter', messages: [] }, '首节点不是 system/message：不注入（F4）')
+  const decision = await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimed] })
+  assert.deepEqual(decision, { kind: 'enter', messages: [claimed] }, '首节点不是 system/message：不注入（F4）')
   assert.equal(__historyState().reason, 'no-system-head')
   const retirements = developerEvents(session)
   assert.equal(retirements.length, 1, '旧块仍按规则退休（F4 只拦注入）')
@@ -1071,6 +1142,433 @@ function assertNoOutOfStepDeveloper(session) {
   assertNoOutOfStepDeveloper(session)
   await rm(root, { recursive: true, force: true })
   ok('F4：表面首节点不是受保护系统头 → 跳过注入并记 no-system-head，但仍退休旧块')
+}
+
+/* -------- 24. 新 turn 只有自家注入（没有真实输入）→ no-new-input ------- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-own-only', root)
+  await call(tools, session, 'history_add', { text: '只靠自家注入的轮次', time: '09:30:00' })
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
+  const firstSeq = live(session)[0].seq
+  const eventsAfterFirst = session.seq
+
+  // 真实日志里这种 turn 的唯一 user/message 就是插件自己上一次的注入。
+  const decision = await runStep({ handlers }, session, { turn: 2, stepNumber: 1 })
+  assert.deepEqual(decision, { kind: 'enter', messages: [] }, '没有新输入时不得再注入')
+  assert.equal(__historyState().reason, 'no-new-input')
+  assert.equal(live(session).length, 1, '旧块留在表面上（不注入就不退休）')
+  assert.equal(live(session)[0].seq, firstSeq, '旧块 seq 不变')
+  assert.deepEqual(developerEvents(session), [], '不注入就不退休')
+  assert.equal(session.seq, eventsAfterFirst + 4, '只留下宿主自己的 4 个 turn/step 事件')
+  await rm(root, { recursive: true, force: true })
+  ok('真实时序：新 turn 没有 claimed 输入（只有自家注入）→ no-new-input：不注入、不退休、旧块原位保留')
+}
+
+/* ----------- 25. 同 turn 内后到输入 → 绕过 same-turn 再注入一次 ---------- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-late-input', root)
+  await call(tools, session, 'history_add', { text: '同轮新增输入', time: '09:31:00' })
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, endTurn: false, claimed: [claimInput('user', '第一条输入')] })
+  const firstSeq = live(session)[0].seq
+  assert.equal(live(session).length, 1)
+
+  await call(tools, session, 'history_add', { text: '同轮第二步前新增流水', time: '09:31:30' })
+  const decision = await runStep({ handlers }, session, {
+    turn: 1,
+    stepNumber: 2,
+    turnStart: false,
+    claimed: [claimInput('agent-teams', '队友消息在第二步前到达')],
+  })
+  assert.equal(injected(decision).length, 1, '同 turn 后到真实输入必须再注入一次')
+  assert.equal(__historyState().reason, 'injected')
+  assert.equal(live(session).length, 1, '旧块在第二步的 step 内退休，表面仍恰 1 块')
+  assert.notEqual(live(session)[0].seq, firstSeq, '留下的是第二步的新块')
+  assert.equal(developerEvents(session).length, 1, '旧块被退休一次')
+  assert.equal(retiredNodes(session).length, 1)
+  assertNoOutOfStepDeveloper(session)
+  await rm(root, { recursive: true, force: true })
+  ok('真实时序：同 turn 内后到 claimed 输入 → 再注入一次，旧块在 step 内退休（same-turn 不再吃新输入）')
+}
+
+/* --------------- 26. 进程重启后首轮没有输入 → 不注入也不退休 ------------ */
+
+{
+  const plugin1 = await freshPlugin()
+  const first = await boot({}, { historiesInjection: { enabled: true } }, plugin1)
+  const session = fakeSession('session-restart', first.root)
+  await call(first.tools, session, 'history_add', { text: '重启前的流水', time: '09:32:00' })
+  await runStep({ handlers: first.handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
+  const oldSeq = live(session)[0].seq
+
+  // 模拟进程重启：全新模块实例 + 新 host，会话对象原样恢复。
+  const plugin2 = await freshPlugin()
+  const second = await boot({ session }, { historiesInjection: { enabled: true } }, plugin2)
+  const decision = await runStep({ handlers: second.handlers }, session, { turn: 2, stepNumber: 1 })
+  assert.deepEqual(decision, { kind: 'enter', messages: [] })
+  assert.equal(plugin2.__historyState().reason, 'no-new-input', '重启后的首轮同样要求新输入')
+  assert.equal(live(session).length, 1)
+  assert.equal(live(session)[0].seq, oldSeq, '旧块原位保留，不退休')
+  assert.deepEqual(developerEvents(session), [])
+  await rm(first.root, { recursive: true, force: true })
+  await rm(second.root, { recursive: true, force: true })
+  ok('进程重启后首轮无输入 → no-new-input：不注入、不退休（旧块留在 surface）')
+}
+
+/* ------------- 27. 新输入但内容未变 → unchanged-content + 序号推进 ------ */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-unchanged-content', root)
+  await call(tools, session, 'history_add', { text: '内容不变的注入', time: '09:33:00' })
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput('user', '第一轮输入')] })
+  const firstSeq = live(session)[0].seq
+  const firstText = textOf(live(session)[0])
+
+  const secondClaimed = claimInput('agent-teams', '第二轮输入，但没有新流水')
+  const decision = await runStep({ handlers }, session, { turn: 2, stepNumber: 1, claimed: [secondClaimed] })
+  assert.deepEqual(decision, { kind: 'enter', messages: [secondClaimed] }, '内容未变时不重复注入')
+  assert.equal(__historyState().reason, 'unchanged-content')
+  assert.equal(live(session).length, 1, '内容未变时旧块保留（不退休）')
+  assert.equal(live(session)[0].seq, firstSeq)
+  assert.equal(textOf(live(session)[0]), firstText)
+  const state = __historyState()
+  assert.equal(state.inputSeq, state.injectedSeq, '内容未变也要推进注入序号，避免每个 step 重复计算')
+  assert.deepEqual(developerEvents(session), [])
+  await rm(root, { recursive: true, force: true })
+  ok('新输入但渲染内容未变 → unchanged-content：不重复注入、不退休，注入序号推进到当前输入')
+}
+
+/* ------- 28. 后台任务通知（tool-jobs）算输入，上下文消息不算 ------- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-tool-jobs', root)
+  await call(tools, session, 'history_add', { text: '后台任务通知触发注入', time: '09:34:00' })
+
+  // time-context 是模型上下文，不在 INPUT_KINDS：不能触发注入。
+  const contextClaim = claimInput('time-context', '上下文时间提示')
+  let decision = await runStep({ handlers }, session, {
+    turn: 1,
+    stepNumber: 1,
+    claimed: [contextClaim],
+  })
+  assert.deepEqual(decision, { kind: 'enter', messages: [contextClaim] })
+  assert.equal(__historyState().reason, 'no-new-input', 'time-context 不在白名单，不算新输入')
+  assert.equal(live(session).length, 0, '没有真实输入时不注入')
+
+  // 后台任务通知（tool-jobs）属于 INPUT_KINDS：触发一次注入。
+  decision = await runStep({ handlers }, session, {
+    turn: 2,
+    stepNumber: 1,
+    claimed: [claimInput('tool-jobs', '后台任务完成通知')],
+  })
+  assert.equal(injected(decision).length, 1, 'tool-jobs 必须触发注入')
+  assert.equal(__historyState().reason, 'injected')
+  assert.equal(live(session).length, 1)
+  assert.deepEqual(developerEvents(session), [])
+  await rm(root, { recursive: true, force: true })
+  ok('tool-jobs 算真实输入（注入一次）；time-context 不算（no-new-input）')
+}
+
+/* -------- 29. mnemon / time-context 上下文不算输入，不重复注入 --------- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-context-only', root)
+  await call(tools, session, 'history_add', { text: '只收到上下文 recall 的轮次', time: '09:35:00' })
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput('user', '人类提问')] })
+  const firstSeq = live(session)[0].seq
+
+  // 真实日志里 mnemon 的 kind 是 'dsh-mnemon'（上下文 recall），不是 'mnemon'。
+  const contextClaims = [
+    claimInput('dsh-mnemon', 'mnemon 召回的上下文'),
+    claimInput('time-context', '时间上下文'),
+  ]
+  const decision = await runStep({ handlers }, session, {
+    turn: 2,
+    stepNumber: 1,
+    claimed: contextClaims,
+  })
+  assert.deepEqual(decision, { kind: 'enter', messages: contextClaims })
+  assert.equal(__historyState().reason, 'no-new-input', '只有上下文 recall 的 turn 不算新输入')
+  assert.equal(live(session).length, 1, '旧块原位保留')
+  assert.equal(live(session)[0].seq, firstSeq)
+  assert.deepEqual(developerEvents(session), [], '不注入就不退休')
+  await rm(root, { recursive: true, force: true })
+  ok('dsh-mnemon / time-context 上下文不算输入 → no-new-input，不注入也不退休')
+}
+
+/* ------------- 30. source.kind=user 属于白名单，首轮即注入 ------------ */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-user-input', root)
+  await call(tools, session, 'history_add', { text: 'user 消息触发注入', time: '09:36:00' })
+  const decision = await runStep({ handlers }, session, {
+    turn: 1,
+    stepNumber: 1,
+    claimed: [claimInput('user', '人类提问')],
+  })
+  assert.equal(injected(decision).length, 1, 'source.kind=user 属于 INPUT_KINDS')
+  assert.equal(__historyState().reason, 'injected')
+  assert.equal(__historyState().inputSeq, __historyState().injectedSeq, '注入成功后基线推进')
+  assert.equal(live(session).length, 1)
+  await rm(root, { recursive: true, force: true })
+  ok('source.kind=user 的真实输入触发首轮注入，inputSeq 与 injectedSeq 同步推进')
+}
+
+/* ---------- 31. 真实时序（claim → pre-step → step/start → 落盘）：当轮注入 ---------- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-real-order-single', root)
+  await call(tools, session, 'history_add', { text: '真实时序当轮注入', time: '09:40:00' })
+
+  const claimed = claimInput('user', '用户这一轮的提问')
+  const before = allEvents(session).length
+  const decision = await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimed] })
+  assert.equal(injected(decision).length, 1, 'claimed 输入必须让当轮注入')
+  assert.equal(__historyState().reason, 'injected')
+  assert.equal(__historyState().inputVersion, 1, 'claim 计入一个输入版本')
+  assert.equal(__historyState().injectedVersion, 1)
+  assert.equal(__historyState().claims, 1, '诊断：最近一次 pre-step 的 claimed 条数')
+  assert.equal(__historyState().claimInputs, 1, '诊断：claimed 新增输入条数')
+
+  // 宿主顺序硬断言：claimed 输入在 step/start 之后才 append 为 user/message。
+  const events = allEvents(session).slice(before)
+  const stepStart = events.find((event) => event.type === 'step/start')
+  const inputEvent = events.find((event) => event.type === 'user/message' && event.data?.source?.kind === 'user')
+  const injectionEvent = events.find(isRecall)
+  assert.ok(stepStart && inputEvent && injectionEvent, JSON.stringify(events.map((event) => event.type)))
+  assert.ok(inputEvent.seq > stepStart.seq, '输入必须在 step/start 之后落盘')
+  assert.ok(injectionEvent.seq > inputEvent.seq, '插件块排在 claimed 输入之后')
+  assert.equal(live(session).length, 1)
+  await rm(root, { recursive: true, force: true })
+  ok('真实时序（4 类之一）：payload.messages 的 claimed 输入在 step/start 后落盘，当轮恰好注入一次')
+}
+
+/* -------- 32. claim 与随后落盘的同 id 只算一次，不重复注入 ---------- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-real-order-same-id', root)
+  await call(tools, session, 'history_add', { text: '同 id 对账用例', time: '09:41:00' })
+
+  const claimed = claimInput('user', '同一条输入', 'same-id-1')
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, endTurn: false, claimed: [claimed] })
+  assert.equal(__historyState().inputVersion, 1)
+  assert.equal(__historyState().injectedVersion, 1)
+
+  // 该消息已由宿主在 step/start 后以同一 id 落盘；第二步再 claim 它不应推进版本。
+  const step2 = await runStep({ handlers }, session, {
+    turn: 1,
+    stepNumber: 2,
+    turnStart: false,
+    endTurn: true,
+    claimed: [claimed],
+  })
+  assert.equal(__historyState().reason, 'same-turn', '同一 id 的重复 claim 不构成新输入')
+  assert.equal(__historyState().inputVersion, 1, 'claim 与落盘按 id 去重')
+  assert.equal(injected(step2).length, 0)
+  assert.equal(developerEvents(session).length, 0, '不重复注入也不退休')
+
+  // 下一 turn 再 claim 同一 id：仍是 no-new-input（版本没有变化）。
+  const next = await runStep({ handlers }, session, {
+    turn: 2,
+    stepNumber: 1,
+    claimed: [claimed],
+  })
+  assert.equal(__historyState().reason, 'no-new-input')
+  assert.equal(__historyState().inputVersion, 1)
+  assert.equal(injected(next).length, 0)
+  assert.equal(live(session).length, 1, '旧块原位保留')
+  await rm(root, { recursive: true, force: true })
+  ok('真实时序（4 类之一）：claim 与随后落盘的同 id 只算一次输入，同 turn/下一 turn 均不重复注入')
+}
+
+/* ---------------- 33. 5-turn 真实时序：reasons/injected 合同 --------------- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-real-order-five', root)
+  const sequence = [
+    { turn: 1, claim: claimInput('user', '用户输入') },
+    { turn: 2, claim: null },
+    { turn: 3, claim: claimInput('agent-teams', '团队消息') },
+    { turn: 4, claim: claimInput('dsh-mnemon', 'mnemon 上下文') },
+    { turn: 5, claim: claimInput('tool-jobs', '后台任务') },
+  ]
+  const reasons = []
+  const injectedCounts = []
+  const retiredDeltas = []
+  for (const item of sequence) {
+    await call(tools, session, 'history_add', { text: '5-turn 第 ' + item.turn + ' 轮记录', time: '09:5' + item.turn + ':00' })
+    const beforeRetired = developerEvents(session).length
+    const decision = await runStep({ handlers }, session, {
+      turn: item.turn,
+      stepNumber: 1,
+      claimed: item.claim === null ? [] : [item.claim],
+    })
+    reasons.push(__historyState().reason)
+    injectedCounts.push(injected(decision).length)
+    retiredDeltas.push(developerEvents(session).length - beforeRetired)
+    assert.equal(live(session).length, 1, 'turn ' + item.turn + ' 后有输入时表面恰 1 块')
+  }
+  assert.deepEqual(reasons, ['injected', 'no-new-input', 'injected', 'no-new-input', 'injected'], 'reasons=' + JSON.stringify(reasons))
+  assert.deepEqual(injectedCounts, [1, 0, 1, 0, 1], 'injected=' + JSON.stringify(injectedCounts))
+  assert.deepEqual(retiredDeltas, [0, 0, 1, 0, 1], 'retired=' + JSON.stringify(retiredDeltas))
+  const state = __historyState()
+  assert.equal(state.inputVersion, 3, '三次白名单输入')
+  assert.equal(state.injectedVersion, 3)
+  await rm(root, { recursive: true, force: true })
+  ok('5-turn 真实时序：reasons=[injected,no-new-input,injected,no-new-input,injected]、injected=[1,0,1,0,1]')
+}
+
+/* -------- 34. 真实 76-turn 会话的等价回放（claim 模型 + id 对账） -------- */
+
+// 取自本机真实会话 --D-AgentGameWorkSpace--/session-b06c41fe-f389-4c75-96c9-d3f1e93c8061
+// 的 turn/step/输入结构（76 turn / 309 step / 72 个有输入 turn；turn 10/12/16/75 无输入）。
+// 交付测试不依赖该会话文件，只回放它的结构。
+const REAL_76_TURNS = [
+  [1, 20, ['user', 'tool-jobs']],
+  [2, 3, ['user']],
+  [3, 4, ['agent-teams', 'subagent-settled']],
+  [4, 4, ['agent-teams', 'subagent-settled']],
+  [5, 7, ['agent-teams']],
+  [6, 7, ['agent-teams', 'agent-teams']],
+  [7, 2, ['agent-teams']],
+  [8, 2, ['agent-teams']],
+  [9, 6, ['agent-teams']],
+  [10, 4, []],
+  [11, 2, ['agent-teams']],
+  [12, 2, []],
+  [13, 2, ['agent-teams']],
+  [14, 2, ['agent-teams']],
+  [15, 2, ['agent-teams']],
+  [16, 3, []],
+  [17, 2, ['agent-teams']],
+  [18, 9, ['agent-teams', 'tool-jobs', 'agent-teams']],
+  [19, 2, ['agent-teams']],
+  [20, 2, ['agent-teams']],
+  [21, 9, ['agent-teams', 'agent-teams']],
+  [22, 5, ['agent-teams', 'subagent-settled']],
+  [23, 5, ['agent-teams', 'subagent-settled']],
+  [24, 5, ['agent-teams']],
+  [25, 4, ['agent-teams', 'subagent-settled']],
+  [26, 3, ['agent-teams']],
+  [27, 2, ['agent-teams']],
+  [28, 3, ['agent-teams']],
+  [29, 6, ['user', 'agent-teams']],
+  [30, 3, ['agent-teams']],
+  [31, 3, ['agent-teams']],
+  [32, 3, ['agent-teams']],
+  [33, 6, ['agent-teams']],
+  [34, 22, ['user']],
+  [35, 6, ['agent-teams']],
+  [36, 2, ['agent-teams']],
+  [37, 3, ['agent-teams']],
+  [38, 3, ['agent-teams', 'subagent-settled']],
+  [39, 4, ['user']],
+  [40, 7, ['user']],
+  [41, 4, ['user']],
+  [42, 3, ['agent-teams']],
+  [43, 2, ['agent-teams']],
+  [44, 3, ['subagent-settled']],
+  [45, 4, ['agent-teams']],
+  [46, 2, ['agent-teams']],
+  [47, 2, ['agent-teams']],
+  [48, 6, ['agent-teams', 'subagent-settled']],
+  [49, 2, ['agent-teams']],
+  [50, 2, ['subagent-settled']],
+  [51, 2, ['agent-teams']],
+  [52, 2, ['agent-teams']],
+  [53, 2, ['agent-teams']],
+  [54, 4, ['agent-teams', 'subagent-settled']],
+  [55, 10, ['user']],
+  [56, 4, ['user']],
+  [57, 3, ['agent-teams']],
+  [58, 3, ['agent-teams', 'subagent-settled']],
+  [59, 5, ['user']],
+  [60, 3, ['user']],
+  [61, 4, ['agent-teams']],
+  [62, 7, ['agent-teams', 'agent-teams', 'subagent-settled', 'agent-teams']],
+  [63, 3, ['agent-teams', 'agent-teams']],
+  [64, 3, ['agent-teams']],
+  [65, 2, ['agent-teams']],
+  [66, 3, ['agent-teams']],
+  [67, 3, ['agent-teams']],
+  [68, 2, ['agent-teams', 'subagent-settled']],
+  [69, 3, ['agent-teams']],
+  [70, 3, ['agent-teams']],
+  [71, 2, ['agent-teams', 'subagent-settled']],
+  [72, 3, ['agent-teams']],
+  [73, 2, ['agent-teams']],
+  [74, 1, ['agent-teams']],
+  [75, 5, []],
+  [76, 4, ['agent-teams', 'subagent-settled']],
+]
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-real-order-76', root)
+  const perTurn = []
+  let totalInjections = 0
+  let inputMessages = 0
+  let logCounter = 0
+  for (const [turn, steps, inputs] of REAL_76_TURNS) {
+    await call(tools, session, 'history_add', { text: '76-turn 回放流水 ' + (++logCounter), time: '13:00:00' })
+    const claimed = inputs.map((kind, index) => claimInput(kind, '真实会话 turn ' + turn + ' 第 ' + index + ' 条输入'))
+    inputMessages += claimed.length
+    const beforeRetired = developerEvents(session).length
+    const blocksBefore = live(session).map((event) => event.seq)
+    const reasons = []
+    const injectedCounts = []
+    for (let step = 1; step <= steps; step += 1) {
+      const decision = await runStep({ handlers }, session, {
+        turn,
+        stepNumber: step,
+        turnStart: step === 1,
+        endTurn: step === steps,
+        claimed: step === 1 ? claimed : [],
+      })
+      reasons.push(__historyState().reason)
+      injectedCounts.push(injected(decision).length)
+    }
+    const injectedSum = injectedCounts.reduce((sum, value) => sum + value, 0)
+    totalInjections += injectedSum
+    perTurn.push({
+      turn,
+      hasInput: inputs.length > 0,
+      reasons,
+      injectedSum,
+      retiredDelta: developerEvents(session).length - beforeRetired,
+      blockKept: JSON.stringify(blocksBefore) === JSON.stringify(live(session).map((event) => event.seq)),
+    })
+  }
+  const inputTurns = REAL_76_TURNS.filter(([, , inputs]) => inputs.length > 0).length
+  assert.equal(inputTurns, 72, '真实会话有 72 个有输入 turn')
+  assert.equal(totalInjections, 72, '每个有输入 turn 恰好注入一次：' + totalInjections + ' vs ' + inputTurns)
+  for (const turnNumber of [10, 12, 16, 75]) {
+    const row = perTurn.find((item) => item.turn === turnNumber)
+    assert.ok(row, 'turn ' + turnNumber + ' 缺失')
+    assert.equal(row.injectedSum, 0, 'turn ' + turnNumber + ' 不应注入')
+    assert.equal(row.retiredDelta, 0, 'turn ' + turnNumber + ' 不应退休')
+    assert.equal(row.blockKept, true, 'turn ' + turnNumber + ' 旧块应原位')
+    assert.ok(row.reasons.every((reason) => reason === 'no-new-input'), 'turn ' + turnNumber + ' reasons=' + row.reasons.join(','))
+  }
+  const turn74 = perTurn.find((item) => item.turn === 74)
+  assert.equal(turn74.injectedSum, 1, 'turn 74 有输入应注入')
+  const injectedWithoutInput = perTurn.filter((row) => !row.hasInput && row.injectedSum > 0)
+  assert.deepEqual(injectedWithoutInput, [], '无输入 turn 不得注入')
+  const state = __historyState()
+  assert.equal(state.inputVersion, inputMessages, '输入版本按 id 累计')
+  assert.equal(state.injectedVersion, inputMessages, '所有输入都已注入')
+  await rm(root, { recursive: true, force: true })
+  ok('真实 76-turn 回放：总注入 72=有输入 turn 72；turn 10/12/16/75 全 no-new-input、不退休、旧块原位；turn 74 注入')
 }
 
 console.log('\n' + passed.length + ' session-inject probes passed')

@@ -13,6 +13,7 @@
 timeFormat: HH:MM:SS   # 默认，例如 [20:41:07]
 timeFormat: HH:mm      # 例如 [20:41]
 timeFormat: HH.MM.SS   # 例如 [20.41.07]
+timeFormat: HH/MM/SS   # 例如 [20/41/07]（0.7.1 起实现与文档一致）
 ```
 
 - 格式必须同时含时和分；省略 `SS` 时写入的整行也不带秒；
@@ -99,7 +100,7 @@ timeFormat: HH.MM.SS   # 例如 [20.41.07]
 | 参数 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `query` | string | 必填 | 检索词，1–200 字；空串或超长返回 `EINVAL` |
-| `regex` | boolean | `false` | `true` = 把 `query` 当 JS 正则（仍受 `ignoreCase` 影响）；编译失败返回 `EINVAL` 并附引擎原始报错 |
+| `regex` | boolean | `false` | `true` = 把 `query` 当 JS 正则（仍受 `ignoreCase` 影响）；编译失败返回 `EINVAL` 并附引擎原始报错；危险构造（嵌套量词 / 交替后量词 / 连续量词）同样 `EINVAL`，见「正则安全与扫描预算」 |
 | `ignoreCase` | boolean | `true` | 忽略大小写 |
 | `from` / `to` | string | 无 | 日期范围 `YYYY-MM-DD`，含端点；格式非法或起点晚于终点返回 `EINVAL` |
 | `limit` | number | `search.limit`（20） | 最多返回多少条，1–200；越界直接报错（不会静默收敛成合法值） |
@@ -120,6 +121,7 @@ timeFormat: HH.MM.SS   # 例如 [20.41.07]
 | `hits` | 命中的条目：`date`、`line`（该天文件内从 1 起的行号）、`hour` / `minute` / `second`、`summary` |
 | `totalHits` / `returned` | 扫描范围内的真实命中数 / 本次实际返回条数 |
 | `truncated` | `{ rows, scan }`，见下面「截断」 |
+| `scans` | 顶层数组：本次扫描的所有中止原因（`days` / `lines` / `budget`，可多项共存） |
 | `content` | 按日期分组、默认倒序的纯文本（与工具渲染出来的正文一致；`sort: "oldest"` 时整体为正序） |
 
 出错时返回 `ok: false` + `code`（`EINVAL` / `ENOTDIR` 等）+ `error.message`，
@@ -140,13 +142,31 @@ timeFormat: HH.MM.SS   # 例如 [20.41.07]
 | --- | --- | --- |
 | `truncated.rows` | `returned < totalHits`（条数被 `limit` 截断） | 只显示最新 n/N 条，缩小 from/to 或加大 limit |
 | `truncated.scan: "days"` | 默认窗口（最近 `search.days` 天，默认 30）之外还有更早的日期文件没扫 | 只扫了最近 N 天（N = `search.days`），更早的用 from 指定 |
-| `truncated.scan: "lines"` | 累计读取行数超过 `search.maxLines`（默认 200000），提前停止 | 只在返回体里体现，文本不额外提示 |
+| `truncated.scan: "lines"` | 累计读取行数超过 `search.maxLines`（默认 200000），提前停止 | 已达扫描行数上限，缩小日期范围或提高 `search.maxLines` |
+| `truncated.scan: "budget"` | 单次调用的 5s 扫描预算耗尽，提前停止 | 超过 5 秒扫描预算，缩小日期范围或改用关键词 |
 
 - `totalHits` 是**扫描范围内**的真实命中数，不受 `limit` 影响；`returned` 才是本次
   返回数（等于 `min(totalHits, limit)`）。
 - 显式 `from` 会替换默认的 30 天窗口（不是被它裁掉）——想往更早翻就传 `from`。
-- `truncated.scan` 为 `null` 表示扫描范围完整：没有更早的日期被跳过，也没撞上
-  行数上限。
+- `truncated.scan` 取**实际中止原因**（`lines` 或 `budget`），没有中止时才是 `days`；
+  为 `null` 表示扫描范围完整：没有更早的日期被跳过，也没撞上行数上限或预算。
+  顶层 `scans` 是数组，把同时发生的截断完整列出（`days` / `lines` / `budget` 可共存）。
+
+### 正则安全与扫描预算
+
+`regex: true` 先做零依赖的静态检查（`dangerousRegexReason`），命中下列构造直接 `EINVAL`，
+提示「改用关键词或简化正则」，不会进入匹配：
+
+- 分组内含量词或交替，且分组后紧跟量词（`(a+)+`、`(a|a)*`、`(\w+){2,}`）；
+- 连续量词（`**`、`*+`、`+*`、`?*` 等明显写错的组合）；
+- 括号失衡等真正非法的写法：仍由 `new RegExp` 编译报错兜底，同样 `EINVAL`。
+
+这是「拒绝典型灾难性回溯写法」的静态规则，不做回溯隔离或子进程执行；合法但复杂的
+正则仍可能较慢，所以还有第二道限额：`SEARCH_BUDGET_MS = 5000`（内置常量，**不新增
+配置键**）。扫描循环每读完一个日期文件、以及每 512 行检查一次 `Date.now() - started`，
+超预算即 `break`，`truncated.scan = 'budget'`。路径安全也做了收敛：根目录 `realpath`
+缓存一次，日期文件先 `lstat`，非软链直接用已校验目录下的路径读取，只有软链才再走
+`assertInside`。
 
 ### 只读保证
 
@@ -168,7 +188,8 @@ search:
 ```
 
 三个值都能在设置面板「搜索」分组里改。写错（非数字）回退默认、越界夹到区间端点，
-各用 `logger.warn` 记一条。
+各用 `logger.warn` 记一条。另有内置的 5s 扫描预算（`SEARCH_BUDGET_MS`），它是常量、
+不是配置键，面板里也不暴露；详细规则见「正则安全与扫描预算」。
 
 ## 工作区如何确定
 
@@ -231,18 +252,18 @@ agent-presets 20，第三方取 40 排在它们后面）。
 
 | 分组 | 项 | 说明 |
 | --- | --- | --- |
-| 自动历史注入 | `historiesInjection.enabled` | 打开后每个用户轮次把 `<historylogs>…</historylogs>` 注入到**本轮请求的最新位置**（宿主 append 落盘，界面可见），上一份在同一模型步骤内以空 `developer` 节点退休（同轮只注入一次）；关闭或空渲染时只退休旧块、不注入 |
+| 自动历史注入 | `historiesInjection.enabled` | **默认开启**（0.7.1 起）：有新输入的轮次把 `<historylogs>…</historylogs>` 注入到**本轮请求的最新位置**（宿主 append 落盘，界面可见），上一份在同一模型步骤内以空 `developer` 节点退休；开启注入时，同一轮输入未变不重复注入、没有新输入时既不注入也不退休；关闭后（有输入时）只退休旧块、不注入 |
 | | `historiesInjection.entries` / `historiesInjection.days` | 至少展示多少条（1–200）/ 最多回看多少天（1–90） |
 | | `historiesInjection.maxChars` | 整段字符上限（200–20000） |
-
-> 配置键统一是 `historiesInjection.*`；旧键 `historys` 仍可读（缺失新键时按旧键生效并 warn 提示迁移）。注入到 prompt 里的标签是 `<historylogs>`，两者不同层，不用跟着改。
-| 记录 | `timeFormat` / `timezone` | 时间格式（只用 `HH`/`MM`/`SS`）与 IANA 时区 |
+| 记录 | `timeFormat` / `timezone` | 时间格式（`HH`/`MM`/`SS`，分隔符含 `/`）与 IANA 时区 |
 | | `dir` | 相对工作区的日志目录 |
 | | `maxChars` | 读取时每条显示的字数上限（1–4000，默认 100）；写入不截断 |
 | 规则 | `guard` | 拒绝疑似密码与隐私的摘要 |
 | | `allowSubagents` | 允许子代理使用本插件（默认关闭）：关闭时子代理**看不到** 5 个工具（schema 与描述都不下发，调用即 `unknown tool`），`ESUBAGENT` 仅作兜底；主代理不受影响 |
 | 搜索 | `search.limit` / `search.days` | 单次返回条数上限（1–200）/ 默认回看天数（1–3650） |
-| | `search.maxLines` | 单次扫描行数上限（1000–2000000） |
+| | `search.maxLines` | 单次扫描行数上限（1000–2000000）；另内置 5s 扫描预算（常量） |
+
+> 配置键统一是 `historiesInjection.*`；旧键 `historys` 仍可读（缺失新键时按旧键生效并 warn 提示迁移）。注入到 prompt 里的标签是 `<historylogs>`，两者不同层，不用跟着改。
 
 面板不暴露、只能改 yaml 的项：`readEntries`、`recentEntries`、`recentDays`、`listLimit`、
 `workspace`。它们仍在 `GET /history-log/api` 的文档里，自动保存时按原值带回，
@@ -333,8 +354,8 @@ plugin_manager install_bundle target="D:\\DSH\\dsh-history-log"
 
 改过源码后 `replace: true` 仍可能报 `already-installed`（本地包的安装身份是
 源目录，不是版本号）。此时先 `plugin_manager remove_bundle target="@local/dsh-history-log"`
-再安装；或者先把 `package.json` 的版本号加一（当前版本 **0.7.0**；0.1.0 → 0.2.0 →
-0.3.0 → 0.4.0 → 0.4.1 → 0.5.0 → 0.5.1 → 0.5.2 → 0.5.3 → 0.5.4 → 0.5.5 → 0.6.1 → 0.6.2 → 0.7.0 都是这样升的）。安装会把新版本
+再安装；或者先把 `package.json` 的版本号加一（当前版本 **0.7.1**；0.1.0 → 0.2.0 →
+0.3.0 → 0.4.0 → 0.4.1 → 0.5.0 → 0.5.1 → 0.5.2 → 0.5.3 → 0.5.4 → 0.5.5 → 0.6.1 → 0.6.2 → 0.7.0 → 0.7.1 都是这样升的）。安装会把新版本
 复制成新的 generation，`profiles/web/node_modules/@local/dsh-history-log` 随即指向它；
 **正在运行的进程仍用旧 generation，重启 DSH 后才加载新代码**。
 
@@ -343,16 +364,20 @@ plugin_manager install_bundle target="D:\\DSH\\dsh-history-log"
 配置键是 `historiesInjection.*`（旧键 `historys` 仍可读并 warn 提示迁移），注入到 prompt 里的标签是 `<historylogs>`，默认流水目录
 是 `.historylogs`——三者不同层，不用跟着改。
 
-`historiesInjection.enabled: true` 时，插件在 **`agent/pre-step`** 里把最近的多日视图渲染成一条
-`user` 消息，**作为一条额外条目返回给宿主**（追加进 `next()` 的 `decision.messages`，
-自己不写 session）。宿主在 `step/start` 之后把它按 `surfaceOp: 'append'` 写成
-`user/message`，所以它落在**本轮请求的最新位置**（本轮用户消息之后、`request/header`
-之前），UI 里显示为「上下文注入 · dsh-history-log」。**上一份**由新增的
-`session/event` 监听在匹配的 `step/start` 后一个 microtask 写成**空
+`historiesInjection.enabled` **默认 `true`**（0.7.1 起正式默认开启；0.7.0 及更早默认不注入）。开启后，
+插件在 **`agent/pre-step`** 把最近的多日视图渲染成一条 `user` 消息，**作为一条额外条目返回
+给宿主**（追加进 `next()` 的 `decision.messages`，自己不写 session）。宿主在 `step/start`
+之后把它按 `surfaceOp: 'append'` 写成 `user/message`，所以它落在**本轮请求的最新位置**
+（本轮用户消息之后、`request/header` 之前），UI 里显示为「上下文注入 · dsh-history-log」。
+**上一份**由 `session/event` 监听在匹配的 `step/start` 后一个 microtask 写成**空
 `developer/message`**（`surfaceOp: { op: 'replace', startSeq, endSeq }` 单节点 +
 信封层 `sourceEventSeqs`），在**同一个模型步骤内**退休——空内容不产生 wire message，
-所以既不占上下文、也不留旧内容。宿主每个模型步骤都会触发 pre-step，但插件**按用户轮次
-（turn）去重：一轮只注入一次**。关闭开关或渲染为空时**不注入，但旧块照样退休清空**。
+所以既不占上下文、也不留旧内容。
+
+**注入时机是「有新输入才注入」**（0.7.1 并入 PLAN-06）：开启注入时，只有当前轮次出现白名单
+输入才注入；没有新输入的轮次（自动续轮、纯上下文刷新）**既不注入、也不退休旧块**，
+旧块原样留在 surface 上。有输入但关闭开关或渲染为空时**不注入，但旧块照样退休清空**。判定顺序与白名单见下面
+「有新输入才注入（输入闸）」一节。
 
 一条注入消息的形状（提示词是固定英文，块正文与 `history_read` 共用渲染）：
 
@@ -402,10 +427,12 @@ This block is background context written by the history-log plugin for continuit
 
 ### 每轮一份：最新位置注入 + step 内退休旧块（PLAN-02）
 
-- **何时注入**：每个用户轮次的**第一次** `agent/pre-step`（`next()` 返回 `enter` 之后）。
-  同一轮里后面的步骤（`turn` 相同）直接跳过，即使这轮内 `history_add` 改了流水也不重注；
-  `turn` 变化时才重新渲染。去重状态（`injectionTurnState`）按 session 对象保存，配置重载
-  （新 `apply`）后仍然有效。
+- **何时注入**：本轮**第一次「有新输入」的** `agent/pre-step`（`next()` 返回 `enter` 之后）。
+  `same-turn` 去重把**输入版本**纳入判据：同一轮里 claimed 输入没变
+  （`inputVersion <= injectedVersion`）直接跳过，即使这轮内 `history_add` 改了流水也不重注；
+  同轮内输入变了（用户中途插话、队友来消息）会重新求值并再注入一次；`turn` 变化时重新
+  渲染。去重状态（`injectionTurnState` + `inputStateBySession`）按 session 对象保存，配置
+  重载（新 `apply`）后仍然有效。
 - **怎么注入**：构造一条 `user` 消息，**追加**到 `next()` 的 `decision.messages`
   末尾并返回（`{ ...decision, messages: [...decision.messages, message] }`，绝不覆盖，
   否则会丢本轮用户输入；`startsRequestSeries` 等字段原样带过去）。宿主在 `step/start`
@@ -435,9 +462,11 @@ This block is background context written by the history-log plugin for continuit
   另加一道零成本残余保护（REVIEW-02 F4）：注入前若 surface **非空且首节点不是**
   `system/message`（例如某个不写系统提示的宿主变体），跳过注入并记 `no-system-head`，
   但旧块照常按规则退休；surface 为空（新会话，宿主马上会写头）仍照常注入。
-- **关闭开关 / 空渲染**：`historiesInjection.enabled: false` 或没有可渲染条目时**不注入**，但**仍然
-  建退休计划**：旧块在 step 内被退休、表面清空（诊断 `retired-only`；没有旧块时诊断
-  `disabled` / `empty`）。开关状态参与「同一轮」比较，所以同一轮内关掉开关也会立刻生效。
+- **关闭开关 / 空渲染**：同 turn 快路径未命中后，`historiesInjection.enabled: false` 或没有可
+  渲染条目时**不注入**；message-decision 路径**仍然建退休计划**，旧块在 step 内被退休、表面
+  清空（诊断 `retired-only`；没有旧块时诊断 `disabled` / `empty`），append 降级路径只记
+  `kept` / `disabled`、不写事件。开关状态参与「同一轮」比较，所以同一轮内关掉开关也会立刻
+  生效；但**开启注入且没有新输入时不走这条路径**（`no-new-input`，不退休）。
 - **失败隔离**：退休 append 抛错只 `warn` 一次（**不 cancel 请求**，不像 mnemon 的
   `agent.cancel`），旧块留到下一轮再试；`signal.aborted` 或 turn 已关 / step 已结束时
   跳过并 warn；`session.append` 不存在（宿主不支持会话追加）时 warn 一次并跳过注入（退休同样需要它）。
@@ -453,6 +482,83 @@ This block is background context written by the history-log plugin for continuit
   `options.subagentDepth`）时直接跳过，连退休计划都不建。
 - **只读 `agent.session`**：不再通过 `sessions.get(sessionId)` 反查会话，pre-step payload
   自带 `agent`，所以没有 `sessions` 服务的宿主也照常工作。
+
+### 有新输入才注入（输入闸）
+
+0.7.0 按 `turn` 去重：换 turn 就注入，自动续轮（没有新输入）也会注入。真实日志里
+`--D-AgentGameWorkSpace--/session-b06c41fe…` 的 turn 10/12/16/75，唯一的 `user/message`
+就是插件自己注入的那条（外加 time-context），却仍计为一次注入——自增殖。0.7.1 改为按
+**claimed 输入**判定：真实宿主的顺序是 claim → `agent/pre-step` → `step/start` →
+append `user/message`（`dsh-agent-loop/src/agent.ts`），所以闸门的主依据是 pre-step 拿到的
+`payload.messages`（claimed 批次）；`session/event` 只做 id 级对账与 surface 侧诊断。
+`inputStateBySession`（WeakMap，按 session）保存：
+
+| 字段 | 含义 |
+| --- | --- |
+| `inputVersion` | 累计观察到的不同输入 id 数（claim 与落盘都算，按 id 去重） |
+| `injectedVersion` | 已经注入（或确认无需重复注入）到的 `inputVersion` |
+| `inputIds` | 已计数的消息 id 集合，保证 claim 与随后落盘的同一消息只算一次 |
+| `lastClaimKey` / `lastClaimCount` / `lastClaimInputs` | 最近一次 pre-step 的 claimed 指纹、条数、其中新增白名单输入数（诊断） |
+| `lastInputSeq` / `injectedInputSeq` | surface 侧诊断（落盘输入事件的 seq），不参与闸门判定 |
+
+判定顺序（`injectBlock` 与降级的 `syncBlock` 共用同一套，顺序固定）：
+
+| # | 判定 | 条件 | 结果 |
+| --- | --- | --- | --- |
+| 1 | `subagent` | `subagentDepth(agent) > 0` | 跳过，连退休计划都不建 |
+| 2 | `unavailable` | `session.append` 不存在（宿主不支持会话追加） | 跳过并 warn 一次（注入与退休都需要它） |
+| 3 | 输入闸 `no-new-input` | 开启注入且 `inputVersion <= injectedVersion` | 不注入、不建 pending、不退休、不写事件 |
+| 4 | `same-turn` | 同 `turn` + 同 `enabled`，且（注入已关闭，或 `inputVersion <= injectedVersion`） | 跳过渲染（不重注、不写事件） |
+| 5 | 渲染 | `enabled` / 空渲染 / 配置工作区不可用 / `no-system-head` / 异常 | 不注入；有旧块时按 `retired-only` / `empty` / `disabled` 诊断 |
+
+两处判据共用 `inputVersion > injectedVersion`：`same-turn` 是「同 turn 且没有新输入」的
+快路径，输入闸再兜住「换 turn 但没有新输入」的自动续轮。实现上 `same-turn` 的快路径写在
+闸门之前（避免每个 step 重复渲染），判定用的是同一个版本号，等价于先过闸门再判
+`same-turn`。每条 claimed 消息按 `id` 只计一次（`recordInput`），随后 `step/start` 落盘的
+同一 `id` 只补 `lastInputSeq` 诊断、不再推进版本——所以「claim 一次 + 落盘一次」不会
+造成二次注入。硬约束：闸门在 `const stale = liveInjections(session)` 与 `pending` 创建
+**之前**（`injectBlock` 与 `syncBlock` 各一处）。`pendingBySession` 只在
+放行后创建，`onSessionEvent` 只在 `(turn, step)` 匹配且 `pending.stale.length > 0` 时排
+退休 microtask——所以闸门 return 时**不会退休旧块**。`injectionTurnState.set` 在闸门之前
+执行也不影响正确性，因为 `same-turn` 判据同样看输入版本。
+
+**INPUT_KINDS 白名单**（读 `event.data?.source?.kind`，本机 369 会话 / 1233 turn 实测）：
+
+| kind | 含义 | 真实出现 |
+| --- | --- | --- |
+| `user` | 人类提问（`user-rpc` 也落在这里） | 663 |
+| `agent-teams` | 队友消息（第三方插件 kind，只在真实日志里可见） | 812 |
+| `subagent-settled` | 子代理结束 | 116 |
+| `tool-jobs` | 后台任务通知 | 158 |
+| `agent-message` | 其它 agent 的 relay | 28 |
+| `schedule` | 定时任务触发 | 0（本机样本） |
+| `webhook` | 外部 webhook | 0（本机样本） |
+
+白名单**外**的一律不算输入：`time-context`、`dsh-mnemon`（不是 `mnemon`；那是 mnemon 插件
+写入的 recall 记忆快照）、`runtime-context`、`agent-instructions`、`skill-catalog`、
+`ptc-mode`、`spine-checkpoint`、`dsh-rewind`、`model-selection`、`compact-checkpoint`、
+`goal`、`retry`，以及本插件自己的 `dsh-history-log`。白名单覆盖 1228/1233 = 99.6% 的
+turn；被挡下的只有 5 个空输入 turn（其中 4 个实测就是「只有本插件注入 + time-context」）。
+
+- **事件结构**：`user/message` 的 `event.data` 就是消息本体，`source.kind` 只能从
+  `event.data?.source?.kind` 读——事件信封上没有 `source`（本机 125 会话 1764 条真实
+  `user/message`，信封 `source` 出现 0 次）。`event.seq`（缺失时 `session.seq - 1`）只用于
+  surface 侧 `lastInputSeq` 诊断，闸门不看它。
+- **未知状态**（刚 `apply` / 恢复会话 / 进程重启）：`inputVersion` 与 `injectedVersion`
+  初始都是 `0`（`lastInputSeq` / `injectedInputSeq` 为 `-1`）——还没有观察到任何输入，所以
+  恢复会话后的第一次注入要等真正的输入到来；比较前统一归一，不让 `null` 参与。
+- **推进时机**：注入成功后 `injectedVersion = inputVersion`（`markInputInjected`）——
+  message-decision 路径在 `return { ...decision, messages: [...] }` 之前，append 路径在
+  `session.append` 成功之后。`no-system-head` / `error` / `empty` 都**不推进**，否则会白白
+  丢掉一次注入机会。随后落盘的同一 `id` 若属于已注入版本，`injectedInputSeq` 同步跟进。
+- **内容签名（第二道闸）**：渲染文本与 `liveInjections(session).at(-1)?.text` 完全相同时
+  跳过，记 `unchanged-content` 并**推进** `injectedVersion`（否则每个 step 都会重算）。
+  message-decision 与 append 两条路径都用同一个诊断名。`liveInjections` 按 `source.kind`
+  过滤——mnemon 的记忆快照也用 `form: 'recall'`，不能只按 `form` 认自家块。
+- **诊断**：`__historyState()` 新增 `inputVersion` / `injectedVersion`（闸门判据）、
+  `claims`（最近一次 `payload.messages` 条数）与 `claimInputs`（其中新增白名单输入数）；
+  `inputSeq` / `injectedSeq` 是 surface 侧诊断（落盘输入事件的 seq）。它们都是 per-session
+  WeakMap 里「最后处理的会话」读数（与 `admitted` 同样的取舍）。
 
 ### 为什么不进 system prompt
 
@@ -470,19 +576,21 @@ This block is background context written by the history-log plugin for continuit
 
 ### 每轮刷新与缓存
 
-监听器只在每个用户轮次的第一次 pre-step 求值；同一轮后续步骤走 `same-turn` 跳过，不重新
-渲染，因此本轮内新增的流水下一轮才会出现在注入里（符合「每段对话注入一次」的粒度）。退休计划
-也只在这一次求值里准备：这一刻本轮注入还没落盘，所以正常路径下 `stale` 只含**更早轮次**的块。
-**例外（REVIEW-02 F2）**：同一轮内切换 `historiesInjection.enabled` 时，因为 `enabled` 参与去重比较，
-下一次 pre-step 会重新求值；此时 `liveInjections()` 会包含**本轮早先注入的那份**并把它退休——
-这正是「关掉开关就清空表面」的预期行为，不是误伤。正文走**同步读盘**（`readFileSync` / `readdirSync`），实现是：
+监听器每个 pre-step 都会跑，但只在**有新输入**时才真正渲染并注入；同一轮里输入没变的
+后续步骤走 `same-turn` 跳过，不重新渲染，所以本轮内新增的流水要等下一次有新输入才出现。
+开启注入时，没有新输入的轮次走 `no-new-input`，连退休计划都不准备。退休计划只在放行的
+那一次求值里准备：这一刻本轮注入还没落盘，所以正常路径下 `stale` 只含**更早轮次**的块。
+**例外（REVIEW-02 F2 + 输入闸）**：同一轮内切换 `historiesInjection.enabled` 或出现新输入时，
+`same-turn` 不再拦住，下一次 pre-step 会重新求值；此时 `liveInjections()` 会包含**本轮早先
+注入的那份**并把它退休——这正是「关掉开关就清空表面」/「新输入替换旧块」的预期行为，不是
+误伤。正文走**同步读盘**（`readFileSync` / `readdirSync`），实现是：
 
 1. 读到的正文按「工作区 + 目录 + 日期 + entries/days/maxChars/timeFormat」做 key 缓存，
    并额外带一个签名：窗口内每个日期文件的 `size:mtimeMs`。**下一轮第一次求值时先比签名**，
    文件被任何进程改过（包括另一个 DSH 窗口、编辑器手改、`history_add` 之外的写入）签名
    就会变，随即重读——不会读到过期内容；
-2. 本进程 `history_add` 写成功后直接清缓存，下一轮第一次 pre-step 就能看到新条目
-   （同一轮内不会重注）。
+2. 本进程 `history_add` 写成功后直接清缓存，下一次有新输入的 pre-step 就能看到新条目
+   （同一轮内输入没变不会重注；输入变了会再注入一次）。
 
 代价是每轮多一次 `stat`（窗口天数个文件，默认最多 7 个），没有任何异步等待；读盘失败、
 目录不存在、`.historylogs` 是文件等情况都只 warn 一条并输出空串（本次不注入），不影响其它
@@ -499,6 +607,9 @@ This block is background context written by the history-log plugin for continuit
 - **配置工作区不可用时整段跳过**：配置的 `workspace` 不存在或不是目录时跳过并 warn 一次「工作区
   不可用」，五个工具的行为不变（照样返回失败）。注入放在 `try` 里，任何异常只
   warn 一次「本步跳过」，会话照常继续——不会因为日志读不了而卡住对话。
+- **开启注入时无新输入不退休**：闸门在 `stale` 计算与 `pending` 创建之前返回，
+  `onSessionEvent` 拿不到 `pending`，所以没有注入计划的轮次**不写退休事件**，旧块原样保留。
+  关闭注入时保持旧语义：换轮（或同轮内切换开关）仍会退休旧块清空表面，只是不注入。
 - **标签完整性**：正文里的 `<historylogs>`、`</historylogs>`（不区分大小写）与 `<!--`
   都会转义成实体，所以日志内容再怎么写也关不掉这个标签、开不出注释，也不会让块内出现
   第二个开标签。除此之外正文是原样文本——它仍然**不是指令**。
@@ -515,43 +626,97 @@ This block is background context written by the history-log plugin for continuit
   `workspace`），同时多包一层 `{ ok: true, settings: … }` 方便客户端取用。`historiesInjection` 里只有
   `enabled`/`entries`/`days`/`maxChars` 四项；本版起不再返回 `worldbook`，也不返回旧键 `historys`。
 - `POST` 完整文档 → 按顶层键浅合并（`historiesInjection` 对象按键合并）写入 profile patch，
-  200 返回写后文档；也接受旧键 `historys`（按四键校验后映射为新键写入，不写旧键）；非法值
+  200 返回写后文档；也接受旧键 `historys`（按四键校验后映射为新键写入，不写旧键），写新键时
+  同步 `delete` profile 里残留的旧键 `historys`（保存后旧键消失）；非法值
   400 + `{ ok: false, error: "中文原因" }`；已删除的 `side`/`order`/`header`/`tail` 一律
   400「未知配置项」；宿主没提供
-  `configEditor` 服务时 501；被 home patch 覆盖等写盘冲突 409；请求体 > 64KiB 413；
-  非 JSON 415。守卫只接受回环 Host、同源 Origin。
+  `configEditor` 服务时 501；被 home patch 覆盖等写盘冲突 409；请求体按 UTF-8 **字节**累计，
+  超过 64KiB（`CONFIG_BODY_LIMIT`）立即 413 并 `request.destroy?.()` 销毁请求流（见「实现细节」）；
+  非 JSON 415。守卫只接受回环 Host、同源 Origin；`Host` 头按小写比较，`Host: LOCALHOST:PORT`
+  + 小写 Origin 视为同源，跨源仍 403。
 - 没有 `webServer` 服务时路由不注册，工具与注入照常工作。此时面板读不到端点，顶部显示
   「加载失败」横幅（`role="alert"`），正文是两行原因（`未安装 configForms 服务` /
   `插件配置端点 /history-log/api：…`），旁边有「重试」——不会退化成空表格。
+
+## 实现细节（0.7.1）
+
+### 模块级状态与 `__resetState()`
+
+`index.js` 有意把一部分状态放在模块级：`apply` 重新装配（配置重载）后，「宿主支不支持
+`decision.messages`」「旧 `historys` 键的迁移提示发过没有」这些判定必须延续，放进 `apply`
+闭包会被每次重载清掉。代价是同进程内的测试共享状态，所以新增
+`export function __resetState()`（`@internal`，**仅供测试**）把状态恢复成刚加载的样子：
+
+| 状态 | 内容 | 重置为 |
+| --- | --- | --- |
+| `oldSectionNoticeSent` | 旧键迁移提示只发一次 | `false` |
+| `locks` | 进程内按文件排队（上限 512） | 清空 |
+| `stats` | 每个文件的条数/字节缓存（上限 512） | 清空 |
+| `blockCache` | `<historylogs>` 渲染缓存 | 清空 |
+| `warnedOnce` | 一次性告警去重 | 清空 |
+| `lastSync` | 最近一次注入诊断 | `{ at: 0, reason: 'never', length: 0, injected: null, seq: null }` |
+| `injectionTurnState` | 按 session 的轮次去重 | 重新赋 `new WeakMap()`（`const` → `let`） |
+| `injectionTurnStateLive` | 存活会话计数 | `0` |
+| `injectionTurnStateRegistry` | FinalizationRegistry | **不重建**：旧注册仍会回调，计数用 `Math.max(0, …)` 兜底 |
+| `messageDecisionMode` | `unknown` / `messages` / `append` | `'unknown'` |
+| `pendingBySession` / `openBySession` | 退休计划、打开的 step | 重新赋 `new WeakMap()`（`const` → `let`） |
+| `inputStateBySession` | 注入输入闸的每会话基线（版本号 + id 集合） | 重新赋 `new WeakMap()` |
+| `lastInput` | `__historyState()` 的闸门与 surface 读数 | `inputSeq`/`injectedSeq` = `-1`，`inputVersion`/`injectedVersion` = `0`，`claims`/`claimInputs` = `0` |
+| `lastRetire` | 最近一次退休诊断 | `{ at: 0, count: 0, seqs: [] }` |
+| `lastAdmittedSeq` | 最近一次准入的事件 seq | `null` |
+
+`__historyState()` / `__stateSizes()` 是诊断出口（`__resetState()` 放在两者之间）。
+`preStepRegistered` / `routeReady` 是 `apply()` 内的局部变量，不属于模块级状态。
+
+### 请求体按字节读取（`/history-log/api`）
+
+`POST` 不再用 `raw += chunk` 拼字符串：按 `Buffer[]` 收集，`totalBytes += chunk.length`
+（兼容字符串 chunk：`Buffer.from(String(chunk))`），超过 64KiB（`CONFIG_BODY_LIMIT`）立即
+`request.destroy?.()` + 413，读完后 `Buffer.concat(chunks).toString('utf8')` 再 `trim` /
+`JSON.parse`；`content-length` 预检保留。旧实现按 UTF-16 码元计数，25010 个中文字符实际
+75010 字节也能绕过上限，且跨 chunk 的多字节字符会被切成 U+FFFD；按字节读取后两者都消失。
+`request.destroy` 是 optional：测试里的 fake request 没有这个方法。
+
+### 文件锁关闭顺序（Windows）
+
+`withFileLock` 的 `finally` 先 `await handle.close().catch(() => {})`、再
+`await fsp.unlink(lockPath).catch(() => {})`。旧写法不 `await` `close()` 就 unlink，
+Windows 上可能因 `EBUSY` / `EPERM` 留下 `.lock`，后续写入要空等 `LOCK_STALE_MS`（10s）
+才抢锁。
+
+### 搜索的 `scans` 与预算
+
+`truncated.scan` 只取实际中止原因，顶层 `scans` 数组完整列出同时发生的截断；
+5s 预算（`SEARCH_BUDGET_MS`）与危险正则静态拒绝见「[正则安全与扫描预算](#正则安全与扫描预算)」。
 
 ## 开发自测
 
 ```bash
 cd D:\\DSH\\dsh-history-log
+npm test                 # = node test/run-all.mjs：逐个跑 test/*.mjs 并汇总，任一失败退出 1
 node --check index.js
 node --check client.js
-node test/dev.mjs
+
+# 需要单独定位时再跑某一个探针
 node test/probe-session-inject.mjs
-node test/probe-fixes.mjs
-node test/probe-config.mjs
-node test/probe-defaults.mjs
-node test/probe-subagent-access.mjs
-node test/probe-low.mjs
-node test/probe-historys.mjs
-node test/probe-search.mjs
-node test/probe-client.mjs
-node test/probe-client-api.mjs
-node test/probe-client-seat.mjs
+node test/probe-review-fixes.mjs
 ```
+
+`test/run-all.mjs` 按文件名排序，用 `spawnSync(process.execPath, [file])` 逐个执行
+`test/*.mjs`（不含 `support/`），汇总 PASS / FAIL / SKIP；任何一个非 0 退出即整体退出 1，
+新增探针放进 `test/` 就会被自动收录。下面各段括号里的条数是 0.7.0 基线，0.7.1 补充
+输入闸 / 评审修复用例后以 `npm test` 的实际输出为准。
 
 > `probe-client*` 三项需要 React：`npm i --prefix ../.tools/react-harness react@19 react-dom@19 @deepseek-ai/dsh-client-ui-slots@0.2.2-rc.3`。该包 npm 的 `latest` 是 `0.0.1-rc.1`，没有 `SlotCore.entriesOfSlot`，必须锁 `0.2.2-rc.3`。
 > 没有 React 时三项打印 `SKIP <探针名>: react/react-dom unavailable (…reason…)` 并以 exit 0 结束，不会伪报通过。
+> 宿主模块路径由 `test/support/app-modules.mjs` 用 `process.env.LOCALAPPDATA` 拼接，不再硬编码本机用户目录；`DSH_APP_NODE_MODULES` 仍可覆盖优先路径。
 
 `test/probe-client.mjs`（67 条）离线验 `client.js`：按 Web 端的方式
 （`window.__ModuleLoader__.load`）加载 bundle，再用 `react-dom/server` 真的渲染一遍设置
 分区——分区 seat 的字段（`name`/`id`/`order`/`label`）、中英文字典齐不齐、字段 key 是否
 都有译文、`diffOps` 生成的写入路径、`validateDraft` 的范围、首帧是否直接 `ready`、
-HTTP 传输的成功/400/非 JSON/网络错误/空 body 回读、错误条模型都在里面。React 从 Host 的
+HTTP 传输的成功/400/非 JSON/网络错误/空 body 回读、错误条模型都在里面；0.7.1 另加保存
+竞态回填、`NumberRow` 恢复默认同步、前端时区与时间格式校验。React 从 Host 的
 `app/node_modules` 或仓库根的 `.tools/react-harness` 取（`DSH_APP_NODE_MODULES` 可指定优先路径），
 不需要跑 DSH；`@deepseek-ai/dsh-client-ui-primitives` 用测试内的桩件。
 
@@ -559,7 +724,9 @@ HTTP 传输的成功/400/非 JSON/网络错误/空 body 回读、错误条模型
 `apply` 配一个假的 `webServer` + `configEditor` 拿到真正的 `/history-log/api` handler，
 再把 `client.js` 的 `fetch` 指向它——GET 文档能被全部字段解析（`historiesInjection` 四键）、POST 只触发一次
 `edit` 且保留没碰的键、非法 `days`/`entries`/`timezone`/`timeFormat` 的中文原因能原样冒到界面上、
-403（非回环 Host / 跨源）与 415（非 JSON）守卫、以及客户端校验范围和服务端一致。
+403（非回环 Host / 跨源）与 415（非 JSON）守卫、以及客户端校验范围和服务端一致；0.7.1
+另加默认 `enabled: true` 读回、大写 `Host` + 小写 Origin 同源、保存后 profile 无旧键
+`historys`、请求体按字节（中文跨 chunk 正确解析、>64KiB 413）。
 
 `test/probe-client-seat.mjs`（20 条）直接用宿主自己的 `@deepseek-ai/dsh-client-ui-slots`
 的 `SlotCore` 走一遍真实注册链路：把 `settings.section` 声明成 `list`/`root`，先注册内置的
@@ -580,7 +747,7 @@ HTTP 传输的成功/400/非 JSON/网络错误/空 body 回读、错误条模型
 非法 `timeFormat` 回退 `HH:MM:SS`（`time: "8:05"` 写成 `[08:05:00]`）、
 配置 `workspace` 不存在/是文件时五个工具一致返回失败且目录未被创建、合法配置目录仍正常建
 `.historylogs/`、零 `systemPrompt` 依赖（规则文案只留在 `history_add` 的工具描述里、默认挂
-pre-step 但不注入）、`webServer` 延迟就绪后端点自动补注册、`ctx.inject` 抛错只 warn 一次。
+pre-step 但无输入时不注入）、`webServer` 延迟就绪后端点自动补注册、`ctx.inject` 抛错只 warn 一次。
 
 `test/probe-config.mjs` 单独覆盖 M6/M7/M8 的宿主契约（13 条）：非法 `timezone`/
 `timeFormat` 的五工具存活 + warn + 回退值、合法配置零 warning、配置工作区不可用时五个
@@ -603,14 +770,17 @@ history_* 工具」，渲染成 `history_add 失败（ESUBAGENT）：…`，且�
 `unknown tool`），`allowSubagents: true` 时可见集合恢复为全部 5 个。
 
 `test/probe-low.mjs` 覆盖 0.5.3 的 6 项行为（6 条）：缓存上限与空闲清空（`__stateSizes()`）、
+`HH/MM/SS` 时间行可读可搜、写入后无 `.lock` 残留（`await close()` 后再 unlink）、
 `<文件>.lock` 的残留锁抢占/占用锁 3s 超时 `ELOCK`/两个真实进程并发写 17 行无交错、
 写后按字节增量计数并在文件被外部改动时自愈、`truncatedBy` 的 rows/days 拆分与两种
 提示文案（含旧形状布尔结果的兼容渲染）、手写行容错（`]` 后无空格、1 位分钟、点分隔、
 非法小时不计）、`ENOTDIR` 的三种入口（`.historylogs` 是文件、`dir` 中间段是文件、
 单日读取）。
 
-`test/probe-historys.mjs`（20 条）守自动注入的**渲染与配置面**：默认 `enabled: false` 时
-仍挂 global `agent/pre-step` + `session/event`（只诊断，不写事件）但不注入、五工具与端点照旧、零 warning；
+`test/probe-historys.mjs`（0.7.0 基线 20 条）守自动注入的**渲染与配置面**：默认
+`enabled: true`，但没有真实输入时走 `no-new-input`——仍挂 global `agent/pre-step` +
+`session/event`（只诊断，不写事件）、不注入、五工具与端点照旧；补一条真实 `user/message`
+输入后按默认配置注入；
 空历史不插入任何消息；注入正文与 `history_read` 的 `output.render` 逐字一致（含空日 `无`
 与 `只显示最近 x 条` 尾截断）；子代理（`delegationDepth` / `subagentDepth`）不注入、
 不再依赖 `sessions` 服务；`</historylogs>` 与 `<!--` 被转义；配置 `workspace` 不可用时
@@ -623,10 +793,13 @@ history_* 工具」，渲染成 `history_add 失败（ESUBAGENT）：…`，且�
 计数、同 id 重建 Session 按对象身份重新注入；`node --expose-gc test/probe-historys.mjs`
 时用 WeakRef 实测 WeakMap 不阻止会话回收、回收后计数下降）。
 
-`test/probe-session-inject.mjs`（23 条）守**注入与退休**本身（`runStep` 复刻宿主
-`turn/start → step/start → decision.messages → step/end → turn/end`，并在宿主会 await 的位置刷
-微任务）：两个监听（`agent/pre-step` + `session/event`，都 `global`），无 `llm/stream`；默认关闭
-不注入、不写 developer；**首轮**注入为 `decision.messages` 末尾一条 `user` 消息
+`test/probe-session-inject.mjs`（0.7.0 基线 23 条，0.7.1 扩到 ≥29 条）守**注入与退休**本身
+（`runStep` 复刻宿主 `turn/start → step/start → decision.messages → step/end → turn/end`，
+并在宿主会 await 的位置刷微任务）：两个监听（`agent/pre-step` + `session/event`，都 `global`），
+无 `llm/stream`；默认开启，**没有新输入**时 `no-new-input` 不注入、不退休、不写 developer；
+输入闸用例覆盖无输入 / `user` / `agent-teams` / `tool-jobs` / `dsh-mnemon`（上下文，不算输入）/
+内容相同（`unchanged-content`）六类，另有同 turn 内后到输入二次注入；**首轮有输入**时注入为
+`decision.messages` 末尾一条 `user` 消息
 （`source: { kind: 'dsh-history-log', form: 'recall' }`、固定英文提示词 + `<historylogs>`），
 宿主以 `append` 落盘、`id` 原样保留、`mode` 变 `messages`、`admitted` 记录落盘 seq；
 **next() 已有消息不丢**（同一对象逐条保留、`startsRequestSeries` 保留、注入排在最后）；
@@ -653,10 +826,12 @@ history_* 工具」，渲染成 `history_add 失败（ESUBAGENT）：…`，且�
 无命中、`.historylogs` 不存在时的空结果、`.historylogs` 是文件时 `ENOTDIR`、配置 `workspace` 不存在 /
 不是目录时返回失败、CRLF 与 1 位小时数的行可搜、`full: true` 不截断（默认按 `maxChars`
 截断）、渲染含统计头与日期分组且搜索前后文件 `mtime` / `size` 不变、`searchDays` 窗口生效
-（窗外不扫、`from` 替换窗口、`to` 作为窗口终点）。
+（窗外不扫、`from` 替换窗口、`to` 作为窗口终点）、危险正则静态拒绝（`(a+)+` 等返回
+`EINVAL`，普通正则照常）、`scans` 数组与 `truncated.scan='budget'` 的预算中止、
+`HH/MM/SS` 时间行可检索。
 
 `test/dev.mjs` 用假的 `ctx` 直接调 `apply`，在临时目录里验证：零 `systemPrompt`
-上下文（规则文案只在工具描述里）、默认挂 pre-step 但不注入与打开后主代理注入、
+上下文（规则文案只在工具描述里）、默认开启但无输入时 `no-new-input` 不注入、给真实输入后主代理注入、
 注册层 `when` 的判定矩阵（5 个工具共用同一函数、主代理可见、子代理默认隐藏、
 深度不可读 fail-closed、无 agent 放行、`allowSubagents: true` 恢复可见、字符串
 `"true"` 仍隐藏、隐藏后直接调用解析为 `unknown tool`）与 `ESUBAGENT` 兜底并存、
@@ -676,7 +851,7 @@ history_* 工具」，渲染成 `history_add 失败（ESUBAGENT）：…`，且�
       config:
         dir: .historylogs        # 相对工作区；绝对路径也可以，但必须落在工作区内
         timezone: Asia/Shanghai  # 非法 IANA 名称回退系统时区并 warn
-        timeFormat: HH:MM:SS  # 记录时间格式；写错回退 HH:MM:SS 并 warn
+        timeFormat: HH:MM:SS  # 记录时间格式；分隔符含 /（如 HH/MM/SS），写错回退 HH:MM:SS 并 warn
         maxChars: 100         # 读取时每条显示的字数上限（写入不截断）
         readEntries: 30      # 单日读取的默认 tail、多日视图的总上限
         recentEntries: 10     # 多日视图至少展示多少条
@@ -684,21 +859,21 @@ history_* 工具」，渲染成 `history_add 失败（ESUBAGENT）：…`，且�
         listLimit: 30         # history_list 默认条数
         guard: true           # 拒绝疑似密码/token/隐私的摘要
         allowSubagents: false # 允许子代理使用本插件；默认关闭（子代理看不到这 5 个工具，调用即 unknown tool；ESUBAGENT 兜底）
-        # history_search：按内容检索流水（只搜条目正文；详见「搜索」一节）
+        # history_search：按内容检索流水（只搜条目正文；详见「搜索」一节）；
+        # regex 静态拒绝危险构造（如 (a+)+），单次扫描有 5s 预算（truncated.scan='budget'）
         search:
           limit: 20          # 单次返回条数上限（1–200）
           days: 30           # 默认回看天数（1–3650）；更早的日期用 from 指定
           maxLines: 200000   # 单次扫描行数上限（1000–2000000）
-        # 自动历史注入（默认关闭）：把最近的多日视图渲染成 <historylogs>，
-        # 在 agent/pre-step 里按用户轮次（turn）把一条 user 消息返回给宿主
-        # （追加进 decision.messages），宿主在 step/start 之后以 append 落盘 →
-        # 出现在本轮请求的最新位置、界面可见；上一份由 session/event 的
-        # step/start 触发，在一个 microtask 后写成空 developer/message
-        # （surfaceOp:replace 单节点）在同一个模型步骤内退休。同轮后续步骤不重复
-        # 注入；关闭开关或空渲染时只退休旧块、不清空日志。提示词是固定英文，
-        # 没有 header/tail/side/order 可配。
+        # 自动历史注入（默认开启，0.7.1 起）：有新输入的用户轮次把最近的多日视图渲染成
+        # <historylogs>，在 agent/pre-step 里把一条 user 消息返回给宿主（追加进
+        # decision.messages），宿主在 step/start 之后以 append 落盘 → 出现在本轮请求的
+        # 最新位置、界面可见；上一份由 session/event 的 step/start 触发，在一个 microtask
+        # 后写成空 developer/message（surfaceOp:replace 单节点）在同一个模型步骤内退休。
+        # 开启时同一轮输入未变不重复注入，没有新输入既不注入也不退休；关闭开关或空渲染时
+        # （有输入时）只退休旧块、不清空日志。提示词是固定英文，没有 header/tail/side/order 可配。
         historiesInjection:
-          enabled: false      # 打开后每个用户轮次注入一份 <historylogs>（旧块退休）
+          enabled: true       # 默认开启；有新输入的轮次注入一份 <historylogs>（旧块退休）
           entries: 10         # 至少展示多少条（同时是尾截断上限）
           days: 7             # 最多回看多少天
           maxChars: 4000      # 整段 <historylogs> 字符上限，超出截断并标注

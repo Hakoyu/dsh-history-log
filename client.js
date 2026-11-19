@@ -52,7 +52,7 @@ window.__ModuleLoader__.load({
 
       '自动历史注入': 'Automatic injection',
       '启用自动注入': 'Enable automatic injection',
-      '每个用户轮次（turn）把最近的流水渲染成 <historylogs> 段，作为一条 user 消息注入到本轮请求的最新位置（宿主以 append 落盘，界面可见「上下文注入」）；上一份在同一个模型步骤内以空 developer 节点退休（replace 旧节点，不留旧内容、不占上下文）；同一轮内不重复注入；关闭开关或没有可渲染内容时不注入，但会把旧块退休清空；子代理不注入。': 'Returns the recent entries as one <historylogs> user message at the newest position of the request for the current turn (the host appends it, so the UI shows a context injection); the previous block is retired inside the same model step as an empty developer node (replace, no stale content and no wire message); no repeat injection within the same turn; disabling injection or an empty render injects nothing but still retires the old block; subagents are skipped.',
+      '默认开启。每个用户轮次（turn）把最近的流水渲染成 <historylogs> 段，作为一条 user 消息注入到本轮请求的最新位置（宿主以 append 落盘，界面可见「上下文注入」）；上一份在同一个模型步骤内以空 developer 节点退休（replace 旧节点，不留旧内容、不占上下文）；同一轮输入未变时不重复注入；关闭开关或没有可渲染内容时不注入，但会把旧块退休清空；子代理不注入。': 'On by default: for each user turn the recent entries are rendered as one <historylogs> user message at the newest position of the request for the current turn (the host appends it, so the UI shows a context injection); the previous block is retired inside the same model step as an empty developer node (replace, no stale content and no wire message); no repeat injection while the turn input is unchanged; disabling injection or an empty render injects nothing but still retires the old block; subagents are skipped.',
       '注入条数': 'Entries per injection',
       '至少展示多少条流水，1–200。': 'How many entries to show at minimum, 1–200.',
       '回看天数': 'Look-back days',
@@ -69,7 +69,6 @@ window.__ModuleLoader__.load({
       '每行行首的时间格式，例如 HH:MM:SS 或 HH:MM。': 'Clock format at the start of each line, e.g. HH:MM:SS or HH:MM.',
       '时区': 'Time zone',
       'IANA 时区名，例如 Asia/Shanghai；无效时回退系统时区。': 'IANA zone name such as Asia/Shanghai; an invalid value falls back to the system zone.',
-      '在 prompt 里附带 history_add 的写入规则。': 'Add the history_add writing rules to the prompt.',
       '隐私守卫': 'Privacy guard',
       'history_add 会拒绝疑似密码 / 密钥 / token / 身份证 / 卡号的摘要。': 'history_add rejects summaries that look like passwords, keys, tokens, ID numbers, or card numbers.',
       '允许子代理使用': 'Allow subagents',
@@ -91,20 +90,16 @@ window.__ModuleLoader__.load({
       '加载失败': 'Could not load',
       '保存失败': 'Could not save',
       '重试': 'Retry',
-      '该值无效': 'Invalid value',
       '需要 {min}–{max} 的整数': 'Needs an integer in {min}–{max}',
       '这一项请填写内容': 'This field needs a value',
+      '时间格式无效（只支持 HH/MM/SS 三个占位，分隔符可用 : . - _ / 或空格）': 'Invalid clock format (only HH/MM/SS placeholders; separators may be : . - _ / or a space)',
+      '不是合法的 IANA 时区名（例如 Asia/Shanghai）': 'Not a valid IANA time zone name (e.g. Asia/Shanghai)',
       '配置来源：{source}': 'Source: {source}',
       '宿主设置服务': 'Host settings service',
       '插件配置端点': 'Plugin config endpoint',
       '尚未就绪（{status}）': 'Not ready ({status})',
       '未安装 configForms 服务': 'No configForms service in this build',
       '宿主拒绝了这次写入（字段可能不可同步，或设置文档在别处被改动过）。': 'The Host refused the write (the field may not be syncable, or the settings document changed elsewhere).',
-      '保存前请先修正标红的字段。': 'Fix the highlighted fields before saving.',
-      '读取配置失败：{message}': 'Could not read the configuration: {message}',
-      '保存配置失败：{message}': 'Could not save the configuration: {message}',
-      '请求超时': 'The request timed out',
-      '返回的不是 JSON': 'The answer was not JSON',
       '这一段是插件设置，改动会即时写入 Profile，无需手动保存。': 'These settings are written to the Profile as you change them; there is no Save button.',
     }
     const EN = TEXT
@@ -197,6 +192,19 @@ window.__ModuleLoader__.load({
 
     /* ------------------------------------------------------------- model */
 
+    // 与 index.js 的 TIME_FORMAT_RE 等价（分隔符字符类包含 `/`）：HH、MM 必填，SS 可选。
+    const TIME_FORMAT_RE = /^HH([:.\-_ \/]+)MM(?:([:.\-_ \/]+)SS)?$/i
+
+    /** IANA 时区名是否可用：Intl 构造失败（RangeError）即无效，与后端判定一致。 */
+    function isValidTimeZone(zone) {
+      try {
+        new Intl.DateTimeFormat(undefined, { timeZone: zone })
+        return true
+      } catch {
+        return false
+      }
+    }
+
     // One row per editable setting. `path` is resolved inside the config
     // document the Host/channel returns, so the shape stays the plugin's
     // (`historiesInjection.*` is the nested section config; the rest is flat).
@@ -206,9 +214,9 @@ window.__ModuleLoader__.load({
         group: 'inject',
         path: ['historiesInjection', 'enabled'],
         kind: 'boolean',
-        fallback: false,
+        fallback: true,
         label: '启用自动注入',
-        hint: '每个用户轮次（turn）把最近的流水渲染成 <historylogs> 段，作为一条 user 消息注入到本轮请求的最新位置（宿主以 append 落盘，界面可见「上下文注入」）；上一份在同一个模型步骤内以空 developer 节点退休（replace 旧节点，不留旧内容、不占上下文）；同一轮内不重复注入；关闭开关或没有可渲染内容时不注入，但会把旧块退休清空；子代理不注入。',
+        hint: '默认开启。每个用户轮次（turn）把最近的流水渲染成 <historylogs> 段，作为一条 user 消息注入到本轮请求的最新位置（宿主以 append 落盘，界面可见「上下文注入」）；上一份在同一个模型步骤内以空 developer 节点退休（replace 旧节点，不留旧内容、不占上下文）；同一轮输入未变时不重复注入；关闭开关或没有可渲染内容时不注入，但会把旧块退休清空；子代理不注入。',
       },
       {
         id: 'entries',
@@ -270,6 +278,9 @@ window.__ModuleLoader__.load({
         path: ['timeFormat'],
         kind: 'text',
         fallback: 'HH:MM:SS',
+        // 与后端一致的格式校验；失败时用 invalidHint 这个 TEXT 键报错。
+        pattern: TIME_FORMAT_RE,
+        invalidHint: '时间格式无效（只支持 HH/MM/SS 三个占位，分隔符可用 : . - _ / 或空格）',
         label: '时间格式',
         hint: '每行行首的时间格式，例如 HH:MM:SS 或 HH:MM。',
       },
@@ -280,6 +291,9 @@ window.__ModuleLoader__.load({
         kind: 'text',
         fallback: 'Asia/Shanghai',
         wide: true,
+        // Intl 能否解析这个 IANA 时区名；失败时用 invalidHint 这个 TEXT 键报错。
+        check: isValidTimeZone,
+        invalidHint: '不是合法的 IANA 时区名（例如 Asia/Shanghai）',
         label: '时区',
         hint: 'IANA 时区名，例如 Asia/Shanghai；无效时回退系统时区。',
       },
@@ -391,7 +405,8 @@ window.__ModuleLoader__.load({
 
     function fieldValue(document, field) {
       const value = readPath(document, field.path)
-      if (field.kind === 'boolean') return value === true
+      // 布尔项缺失时按 fallback 绘制，与 resetDefaults / allDefault 的口径一致。
+      if (field.kind === 'boolean') return typeof value === 'boolean' ? value : field.fallback === true
       if (field.kind === 'number') {
         const number = Number(value)
         return Number.isFinite(number) ? Math.trunc(number) : field.fallback
@@ -416,6 +431,11 @@ window.__ModuleLoader__.load({
           if (typeof value !== 'string' || value.trim() === '') {
             return `${t(field.label)}：${t('这一项请填写内容')}`
           }
+          // 与后端 readConfigPatch 一致：先 trim，再按字段自带的规则校验。
+          const trimmed = value.trim()
+          const patternOk = field.pattern === undefined || field.pattern.test(trimmed)
+          const checkOk = typeof field.check !== 'function' || field.check(trimmed) === true
+          if (!patternOk || !checkOk) return `${t(field.label)}：${t(field.invalidHint)}`
         }
       }
       return null
@@ -571,8 +591,24 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** 保存成功后的回填：请求发起后草稿若已被用户继续编辑，就只更新 saved/notice，
+     *  草稿保持用户输入、交给下一轮防抖继续保存，不覆盖请求飞行期间的改动。 */
+    function mergeSavedDocument(previous, document, requestSnapshot, source, notice) {
+      const draftUntouched = JSON.stringify(previous.draft) === requestSnapshot
+      return {
+        ...previous,
+        phase: 'ready',
+        draft: draftUntouched ? clone(document) : previous.draft,
+        saved: clone(document),
+        source,
+        error: null,
+        notice,
+        busy: false,
+      }
+    }
+
     function FieldRow(props) {
-      const { field, value, disabled, t, onCommit } = props
+      const { field, value, disabled, t, onCommit, resetEpoch } = props
       const wide = field.wide === true
       const controlClass = wide ? 'hl-controlWide' : 'hl-control'
       const label = t(field.label)
@@ -592,7 +628,7 @@ window.__ModuleLoader__.load({
       }
 
       if (field.kind === 'number') {
-        return h(NumberRow, { field, value, disabled, t, onCommit, label, hint, controlClass })
+        return h(NumberRow, { field, value, disabled, t, onCommit, label, hint, controlClass, resetEpoch })
       }
 
       const control = h(Input, {
@@ -612,14 +648,20 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function NumberRow({ field, value, disabled, t, onCommit, label, hint, controlClass }) {
+    /** NumberRow 何时把显示文本刷回值：值变了，或「恢复默认」把重置代次推高了。 */
+    function shouldSyncNumberText(last, value, resetEpoch) {
+      return last.value !== value || last.resetEpoch !== resetEpoch
+    }
+
+    function NumberRow({ field, value, disabled, t, onCommit, label, hint, controlClass, resetEpoch }) {
       const [text, setText] = React.useState(() => String(value))
-      const last = React.useRef(value)
+      // 记住上次同步的（值，重置代次）：恢复默认时值可能没变，也要把非法输入刷回默认值。
+      const last = React.useRef({ value, resetEpoch })
       React.useEffect(() => {
-        if (last.current === value) return
-        last.current = value
+        if (!shouldSyncNumberText(last.current, value, resetEpoch)) return
+        last.current = { value, resetEpoch }
         setText(String(value))
-      }, [value])
+      }, [value, resetEpoch])
 
       const parse = (raw) => {
         const trimmed = String(raw).trim()
@@ -684,8 +726,12 @@ window.__ModuleLoader__.load({
       }
 
       const [state, setState] = React.useState(() => initialState(nativeForm()))
+      // 恢复默认的代次：递增即驱动 NumberRow 刷新显示文本（值没变也要刷）。
+      const [resetEpoch, setResetEpoch] = React.useState(0)
       const alive = React.useRef(true)
       const autoRetried = React.useRef(false)
+      /** 最近一次已尝试保存的草稿快照：同一个值不自动重试，用户改动或恢复默认后清空。 */
+      const lastTried = React.useRef(null)
 
       /** Commit a state transition, unless the section unmounted meanwhile. */
       const settle = (produce) => {
@@ -764,6 +810,8 @@ window.__ModuleLoader__.load({
       }, [state.notice])
 
       const setField = (field, value) => {
+        // 用户改动即视为一次新的尝试：失败过的同一个值也要能再次保存。
+        lastTried.current = null
         setState((previous) => {
           if (!isPlainObject(previous.draft)) return previous
           const draft = clone(previous.draft)
@@ -780,6 +828,8 @@ window.__ModuleLoader__.load({
           setState((previous) => ({ ...previous, error: problem, notice: null }))
           return
         }
+        // 请求期间用户仍可继续输入：记下发起时的草稿快照，回填时据此判断要不要覆盖 draft。
+        const requestSnapshot = JSON.stringify(current.draft)
         setState((previous) => ({ ...previous, busy: true, error: null, notice: null }))
         try {
           let document
@@ -800,15 +850,8 @@ window.__ModuleLoader__.load({
             source = 'http'
           }
           const allDefault = FIELDS.every((field) => JSON.stringify(readPath(document, field.path)) === JSON.stringify(field.fallback))
-          settle(() => ({
-            phase: 'ready',
-            draft: clone(document),
-            saved: clone(document),
-            source,
-            error: null,
-            notice: t(allDefault ? '已恢复默认' : '已保存'),
-            busy: false,
-          }))
+          // 请求期间的新输入优先：只更新 saved/notice，草稿留给下一轮防抖继续保存。
+          settle((previous) => mergeSavedDocument(previous, document, requestSnapshot, source, t(allDefault ? '已恢复默认' : '已保存')))
         } catch (error) {
           settle((previous) => ({
             ...previous,
@@ -821,6 +864,9 @@ window.__ModuleLoader__.load({
 
       /** 恢复默认：只重置面板暴露的字段，面板之外的项保持原值。 */
       const resetDefaults = () => {
+        // 恢复默认也是一次新尝试；代次加一让 NumberRow 把非法输入文本刷回默认值。
+        lastTried.current = null
+        setResetEpoch((epoch) => epoch + 1)
         setState((previous) => {
           if (!isPlainObject(previous.draft)) return previous
           const draft = clone(previous.draft)
@@ -835,7 +881,6 @@ window.__ModuleLoader__.load({
 
       /** 改动即保存：停下输入 500ms 就写入 Profile。写失败不自动重试，
        *  等下一次改动再试，避免在同一个错误上反复打端点。 */
-      const lastTried = React.useRef(null)
       React.useEffect(() => {
         if (!dirty || state.busy) return undefined
         const snapshot = JSON.stringify(state.draft)
@@ -889,6 +934,7 @@ window.__ModuleLoader__.load({
                 value: fieldValue(document, field),
                 t,
                 onCommit: (next) => setField(field, next),
+                resetEpoch,
               })),
             ),
           )
@@ -997,6 +1043,10 @@ window.__ModuleLoader__.load({
       Section: HistoryLogSection,
       fieldValue,
       validateDraft,
+      mergeSavedDocument,
+      isValidTimeZone,
+      shouldSyncNumberText,
+      TIME_FORMAT_RE,
       bannerFor,
       request,
       httpRead,

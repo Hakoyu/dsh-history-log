@@ -11,7 +11,7 @@
 // Search order:
 //   1. $DSH_APP_NODE_MODULES                         (explicit override)
 //   2. <plugin>/../.tools/react-harness/node_modules (repo-local harness)
-//   3. C:/Users/HKW/AppData/Local/Programs/DSH Desktop/resources/app/node_modules
+//   3. %LOCALAPPDATA%/Programs/DSH Desktop/resources/app/node_modules
 //      (older DSH Desktop layout; kept last so an old install still works)
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
@@ -21,7 +21,11 @@ import { fileURLToPath } from 'node:url'
 export const PLUGIN_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))))
 
 /** The older DSH Desktop app node_modules (absent on newer installs). */
-export const LEGACY_APP_NODE_MODULES = 'C:/Users/HKW/AppData/Local/Programs/DSH Desktop/resources/app/node_modules'
+export const LEGACY_APP_NODE_MODULES = (() => {
+  const localAppData = String(process.env.LOCALAPPDATA ?? '').trim()
+  if (!localAppData) return ''
+  return join(localAppData, 'Programs', 'DSH Desktop', 'resources', 'app', 'node_modules')
+})()
 
 /** Every directory the loader may probe, in order, without duplicates. */
 export function candidateAppDirs() {
@@ -29,7 +33,8 @@ export function candidateAppDirs() {
   const fromEnv = String(process.env.DSH_APP_NODE_MODULES ?? '').trim()
   if (fromEnv) dirs.push(fromEnv)
   dirs.push(resolve(PLUGIN_ROOT, '..', '.tools', 'react-harness', 'node_modules'))
-  dirs.push(LEGACY_APP_NODE_MODULES)
+  // 空串表示本机没有旧安装：不要探测一个不存在的相对路径。
+  if (LEGACY_APP_NODE_MODULES) dirs.push(LEGACY_APP_NODE_MODULES)
   return [...new Set(dirs)]
 }
 

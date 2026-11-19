@@ -23,7 +23,7 @@ import { appendFile, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { __historyState, __stateSizes, apply } from '../index.js'
+import { __historyState, __resetState, __stateSizes, apply } from '../index.js'
 
 const TOOLS = ['history_add', 'history_read', 'history_list', 'history_status', 'history_search']
 const OPEN = '<historylogs>'
@@ -39,9 +39,14 @@ process.env.DSH_HOME = DSH_HOME
 
 /* --------------------------------------------------------------- fake host */
 
+/* 最近一个 fakeHost 的 session/event 分发器：用例体内新建的 session 也要把
+ * append 事件投给当前宿主的监听器（输入闸/退休都只认 session/event）。 */
+let activeEmit = null
+
 function fakeSession(id, root, options = {}) {
   const events = []
   const nodes = []
+  let emit = typeof options.emit === 'function' ? options.emit : activeEmit
   // The host writes the protected `system/message` head before the first user
   // turn; pre-step injection requires it (a user message ahead of the head
   // makes the log unloadable). `systemHead: false` models the race.
@@ -57,7 +62,7 @@ function fakeSession(id, root, options = {}) {
     nodes.push(headSeq)
   }
   const header = { cwd: root, ...(options.delegationDepth ? { delegationDepth: options.delegationDepth } : {}) }
-  return {
+  const session = {
     id,
     header,
     ...(options.subagentDepth === undefined ? {} : { options: { subagentDepth: options.subagentDepth } }),
@@ -85,9 +90,14 @@ function fakeSession(id, root, options = {}) {
       }
       const event = { type, seq, time: Date.now(), data, ...opts }
       events.push(event)
+      if (emit !== null) emit(session, event)
       return event
     },
+    setEmitter(next) {
+      emit = next
+    },
   }
+  return session
 }
 
 function fakeHost(root, options = {}) {
@@ -96,9 +106,16 @@ function fakeHost(root, options = {}) {
   const routes = []
   const warns = []
   const pending = []
+  const emit = (target, event) => {
+    for (const entry of handlers.slice()) {
+      if (entry.name === 'session/event') entry.handler(target, event)
+    }
+  }
+  activeEmit = emit
   const session = typeof options.session === 'function'
     ? options.session(root)
     : options.session ?? fakeSession('session-historiesInjection', root, options)
+  if (typeof session.setEmitter === 'function') session.setEmitter(emit)
   const services = { ...(options.services ?? {}) }
   if (options.sessions !== false && services.sessions === undefined) {
     services.sessions = { get: (id) => (id === session.id ? session : null) }
@@ -184,10 +201,26 @@ const exec = (session) => ({ agent: { id: 'agent-historiesInjection', session } 
 const call = (tools, session, name, args = {}) => tools.get(name).execute(args, exec(session))
 
 /**
- * Run one `agent/pre-step` pass and return the block text the host would admit
- * (or ''). The block rides `decision.messages`, so the text is read from there.
+ * 真实宿主顺序：输入先 claim，只出现在 payload.messages 里；宿主在 step/start
+ * 之后才把它 append 成 user/message（因此这里不预落盘）。
+ */
+let inputCounter = 0
+function claimInput(kind = 'user', text = '本轮用户输入') {
+  inputCounter += 1
+  return {
+    id: 'input-' + inputCounter,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind },
+  }
+}
+
+/**
+ * 按真实宿主顺序跑一次 pre-step，返回块文本（或 ''）。claim 的输入放在
+ * payload.messages，decision.messages 先带 claimed 输入、插件块追加在后。
  */
 async function inject(host, session = host.session, { turn = 1, stepNumber = 1 } = {}) {
+  const claimed = [claimInput()]
   const entry = host.handlers.find((handler) => handler.name === 'agent/pre-step')
   assert.ok(entry, 'agent/pre-step listener must exist')
   const controller = new AbortController()
@@ -195,7 +228,7 @@ async function inject(host, session = host.session, { turn = 1, stepNumber = 1 }
     {
       turn,
       step: stepNumber,
-      messages: [],
+      messages: claimed,
       signal: controller.signal,
       agent: {
         id: 'agent-historiesInjection',
@@ -203,7 +236,7 @@ async function inject(host, session = host.session, { turn = 1, stepNumber = 1 }
         ...(session?.options === undefined ? {} : { options: session.options }),
       },
     },
-    async () => ({ kind: 'enter', messages: [] }),
+    async () => ({ kind: 'enter', messages: [...claimed] }),
   )
   const message = (decision?.messages ?? [])
     .filter((candidate) => candidate?.source?.kind === 'dsh-history-log'
@@ -237,6 +270,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* ------------------- 0. turn 状态按 session 对象身份保存，且可回收 */
 {
+  __resetState()
   const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
   const seed = fakeSession('session-state-seed', root)
   await call(tools, seed, 'history_add', { text: '状态用例', time: '12:00:00' })
@@ -290,20 +324,24 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
   await rm(root, { recursive: true, force: true })
 }
 
-/* ------------------------------------- 1. default off: listener shape */
+/* ------------------------------- 1. default on: listener shape + injection */
 {
   const { root, tools, handlers, routes, warns, session } = await boot({}, {})
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort())
   assert.deepEqual(handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event'],
-    '关闭注入也要挂 pre-step（只诊断，不写事件）+ session/event（退休旧块）')
+    '默认开启也挂 pre-step + session/event（退休旧块）')
   assert.equal(handlers[0].options?.global, true)
   assert.equal(handlers[1].options?.global, true)
   assert.equal(routes.length, 1, '配置端点默认注册')
   assert.deepEqual(warns, [], `默认配置不该有 warning：${warns.join(' | ')}`)
-  assert.equal(await inject({ handlers }, fakeSession('x', root)), '', '关闭时不注入')
-  assert.equal(__historyState().reason, 'disabled')
+  assert.equal(await inject({ handlers }, session), '', '没有流水时即使默认开启也不注入空块')
+  assert.equal(__historyState().reason, 'empty')
+  await call(tools, session, 'history_add', { text: '默认开启的注入', time: '09:00:00' })
+  const text = await inject({ handlers }, session, { turn: 2 })
+  assert.match(text, /默认开启的注入/, '未写 enabled 时默认必须开启注入')
+  assert.equal(__historyState().reason, 'injected')
   await rm(root, { recursive: true, force: true })
-  ok('默认 enabled:false：global pre-step + session/event 监听（不注入）、工具与端点不变、零 warning')
+  ok('默认 enabled:true：global pre-step + session/event 监听、工具与端点不变；无流水不注入，有流水时注入')
 }
 
 /* ----------------------------------- 2. enabled + empty history: no block */
@@ -509,14 +547,14 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 
 /* =========================================================== 配置端点 /api */
 
-function makeRequest({ method = 'GET', url = '/history-log/api', headers = {}, body = '' } = {}) {
-  const chunks = body === '' ? [] : [Buffer.from(body, 'utf8')]
+function makeRequest({ method = 'GET', url = '/history-log/api', headers = {}, body = '', chunks } = {}) {
+  const list = chunks ?? (body === '' ? [] : [Buffer.from(body, 'utf8')])
   return {
     method,
     url,
     headers,
     async *[Symbol.asyncIterator]() {
-      for (const chunk of chunks) yield chunk
+      for (const chunk of list) yield chunk
     },
   }
 }
@@ -559,7 +597,7 @@ function fakeEditor(initial = {}, options = {}) {
 
 /* ------------------------------------- 14. GET document: four historiesInjection keys */
 {
-  const { root, routes } = await boot({}, { historiesInjection: { enabled: true } })
+  const { root, routes } = await boot({}, {})
   assert.equal(routes.length, 1)
   const route = routes[0]
   assert.equal(route.kind, 'exact')
@@ -603,7 +641,11 @@ function fakeEditor(initial = {}, options = {}) {
 
 /* ----------------------------------- 15. POST writes surviving keys only */
 {
-  const editor = fakeEditor({ dir: '.historylogs', historiesInjection: { enabled: false, entries: 10 } })
+  const editor = fakeEditor({
+    dir: '.historylogs',
+    historiesInjection: { enabled: false, entries: 10 },
+    historys: { enabled: true, entries: 3 },
+  })
   const { root, routes } = await boot({ services: { configEditor: editor } }, {})
   const route = routes[0]
 
@@ -620,6 +662,7 @@ function fakeEditor(initial = {}, options = {}) {
   assert.equal(editor.edits.length, 1, '应通过 configEditor 写盘')
   assert.deepEqual(post.json.historiesInjection, { enabled: true, entries: 12, days: 5, maxChars: 2000 })
   assert.equal(editor.entry.options.config.historiesInjection.maxChars, 2000, '持久化到 patch 的值应与响应一致')
+  assert.equal('historys' in editor.entry.options.config, false, '写入新键时必须清掉 profile 里残留的旧键 historys')
 
   // Partial object: only the given keys change.
   const partial = makeResponse()
@@ -712,7 +755,8 @@ function fakeEditor(initial = {}, options = {}) {
 
 /* ------------------------------------- 17. route guards / body limits */
 {
-  const { root, routes } = await boot({}, {})
+  const editor = fakeEditor({ dir: '.historylogs' })
+  const { root, routes } = await boot({ services: { configEditor: editor } }, {})
   const route = routes[0]
   const guards = [
     [{ host: 'evil.example.com' }, 403, /回环/],
@@ -764,8 +808,53 @@ function fakeEditor(initial = {}, options = {}) {
     sameOrigin,
   )
   assert.equal(sameOrigin.statusCode, 200, '同源请求应放行')
+
+  // F4：Host 头大小写不应影响 Origin 比对（new URL().host 恒为小写）。
+  const upperHost = makeResponse()
+  await route.handler(
+    makeRequest({ headers: { host: 'LOCALHOST:43129', origin: 'http://localhost:43129' } }),
+    upperHost,
+  )
+  assert.equal(upperHost.statusCode, 200, `大写 Host + 同源小写 Origin 应放行：${upperHost.raw}`)
+
+  // F3：空请求体保留 400。
+  const emptyBody = makeResponse()
+  await route.handler(
+    makeRequest({ method: 'POST', headers: { host: HOST, 'content-type': 'application/json' }, body: '' }),
+    emptyBody,
+  )
+  assert.equal(emptyBody.statusCode, 400)
+  assert.match(emptyBody.json.error, /请求体为空/)
+
+  // F3：UTF-8 多字节字符跨 chunk 边界也要完整解码（旧实现会变成 U+FFFD）。
+  const chineseBody = JSON.stringify({ dir: '.历史日志', historiesInjection: { enabled: true } })
+  const bytes = Buffer.from(chineseBody, 'utf8')
+  const splitAt = bytes.indexOf(Buffer.from('历', 'utf8')) + 1 // '历' 的 UTF-8 字节中间
+  const split = makeResponse()
+  await route.handler(
+    makeRequest({
+      method: 'POST',
+      headers: { host: HOST, 'content-type': 'application/json' },
+      chunks: [bytes.subarray(0, splitAt), bytes.subarray(splitAt)],
+    }),
+    split,
+  )
+  assert.equal(split.statusCode, 200, split.raw)
+  assert.equal(split.json.dir, '.历史日志', '跨 chunk 的中文必须原样解码')
+
+  // F3：按 UTF-8 字节数而非 UTF-16 码元数限流（25010 个汉字 = 75010 字节）。
+  const wide = makeResponse()
+  await route.handler(
+    makeRequest({
+      method: 'POST',
+      headers: { host: HOST, 'content-type': 'application/json' },
+      body: JSON.stringify({ dir: '汉'.repeat(25010) }),
+    }),
+    wide,
+  )
+  assert.equal(wide.statusCode, 413, wide.raw)
   await rm(root, { recursive: true, force: true })
-  ok('端点守卫：非回环 Host / 跨来源 / 非 JSON / 超 64KiB / 坏 JSON / 非 GET-POST 全部拒绝')
+  ok('端点守卫：非回环 Host / 跨来源 / 非 JSON / 超 64KiB / 坏 JSON / 非 GET-POST 全部拒绝；大写 Host、空体、跨 chunk 中文与宽字节超限各自就位')
 }
 
 /* ------------------------------ 18. old `historys:` config still works */
@@ -802,7 +891,7 @@ function fakeEditor(initial = {}, options = {}) {
 
 /* ---------------- 19. POST the old key lands on historiesInjection only */
 {
-  const editor = fakeEditor({ dir: '.historylogs' })
+  const editor = fakeEditor({ dir: '.historylogs', historys: { enabled: false, entries: 2 } })
   const { root, routes } = await boot({ services: { configEditor: editor } }, {})
   const route = routes[0]
 
@@ -830,6 +919,77 @@ function fakeEditor(initial = {}, options = {}) {
   assert.equal('historys' in get.json, false, 'POST 旧键后 GET 也只含新键')
   await rm(root, { recursive: true, force: true })
   ok('POST 旧键 historys：200、落到 profile 的 historiesInjection.enabled，随后 GET 只含新键')
+}
+
+/* ----------------- 20. 默认开启的完整 step：注入 + 旧块退休 ----------------- */
+
+/** 表面上的 history-log 活块（model-visible），oldest first。 */
+function liveBlocks(session) {
+  return session.surface.nodes
+    .map((seq) => session.eventAt(seq))
+    .filter((event) => event?.type === 'user/message'
+      && event.data?.source?.kind === 'dsh-history-log'
+      && event.data?.source?.form === 'recall')
+}
+
+const allDeveloper = (session) => Array.from({ length: session.seq }, (_, index) => session.eventAt(index))
+  .filter((event) => event?.type === 'developer/message')
+
+const flush = async () => {
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+/** 完整回放一个真实宿主 step：turn/start → pre-step(claim) → step/start → 消息落盘 → 结束。 */
+async function runHostStep(host, session, { turn = 1, stepNumber = 1 } = {}) {
+  const entry = host.handlers.find((handler) => handler.name === 'agent/pre-step')
+  const controller = new AbortController()
+  const claimed = [claimInput()]
+  // 真实宿主先开 turn，再 claim 输入并跑 pre-step。
+  session.append('turn/start', { turn })
+  const decision = await entry.handler(
+    {
+      turn,
+      step: stepNumber,
+      messages: claimed,
+      signal: controller.signal,
+      agent: { id: 'agent-historiesInjection', session },
+    },
+    async () => ({ kind: 'enter', messages: [...claimed] }),
+  )
+  session.append('step/start', { turn, step: stepNumber })
+  await flush()
+  for (const message of decision.messages ?? []) {
+    session.append('user/message', message, { surfaceOp: 'append' })
+  }
+  await flush()
+  session.append('step/end', { turn, step: stepNumber })
+  session.append('turn/end', { turn })
+  return decision
+}
+
+{
+  const host = await boot({}, {})
+  const { root, tools, session, warns } = host
+  await call(tools, session, 'history_add', { text: '完整 step 第一轮', time: '11:00:00' })
+  await runHostStep(host, session, { turn: 1 })
+  assert.equal(liveBlocks(session).length, 1, '第一轮 step 后表面恰 1 块')
+  const firstSeq = liveBlocks(session)[0].seq
+  assert.deepEqual(allDeveloper(session), [], '没有旧块可退休')
+
+  await call(tools, session, 'history_add', { text: '完整 step 第二轮', time: '11:01:00' })
+  await runHostStep(host, session, { turn: 2 })
+  const blocks = liveBlocks(session)
+  assert.equal(blocks.length, 1, '第二轮：旧块退休后表面仍恰 1 块')
+  assert.notEqual(blocks[0].seq, firstSeq, '留下的是新块')
+  const retirements = allDeveloper(session)
+  assert.equal(retirements.length, 1, '旧块通过 session/event 退休一次')
+  assert.deepEqual(retirements[0].sourceEventSeqs, [firstSeq])
+  assert.ok(retirements[0].seq < blocks[0].seq, '退休发生在 step/start，早于新块落盘')
+  assert.deepEqual(warns, [], warns.join(' | '))
+  await rm(root, { recursive: true, force: true })
+  ok('默认开启的完整 step：pre-step 注入 → 宿主落盘 → 旧块在下一步内以空 developer 退休')
 }
 
 await rm(DSH_HOME, { recursive: true, force: true })

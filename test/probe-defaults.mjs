@@ -149,20 +149,34 @@ function fakeSession(root, options = {}) {
   }
 }
 
+/** 真实宿主顺序：输入先 claim（payload.messages），step/start 之后才落盘。 */
+let inputCounter = 0
+function claimInput(kind = 'user') {
+  inputCounter += 1
+  return {
+    id: 'input-' + inputCounter,
+    role: 'user',
+    content: [{ type: 'text', text: '本轮用户输入' }],
+    source: { kind },
+  }
+}
+
 /**
- * Drive one `agent/pre-step` pass, returning the block text the host would
- * admit (or ''). The block rides `decision.messages`.
+ * 按真实宿主顺序跑一次 `agent/pre-step`，返回块文本（或 ''）。
+ * 输入只在 payload.messages（claimed）里，decision.messages 先带 claimed 输入、
+ * 插件块追加在后。
  */
 async function inject(host) {
   const entry = host.handlers.find((handler) => handler.name === 'agent/pre-step')
   if (entry === undefined) return ''
   const session = fakeSession(host.root)
+  const claimed = [claimInput()]
   const controller = new AbortController()
   const decision = await entry.handler(
     {
       turn: 1,
       step: 1,
-      messages: [],
+      messages: claimed,
       signal: controller.signal,
       agent: {
         id: 'agent-defaults',
@@ -170,7 +184,7 @@ async function inject(host) {
         ...(session?.options === undefined ? {} : { options: session.options }),
       },
     },
-    async () => ({ kind: 'enter', messages: [] }),
+    async () => ({ kind: 'enter', messages: [...claimed] }),
   )
   const message = (decision?.messages ?? [])
     .filter((candidate) => candidate?.source?.kind === 'dsh-history-log'
@@ -237,7 +251,7 @@ function ok(message) {
 
 /* ------------------------- 1. 文档默认值：historiesInjection 只有四键，默认值就位 */
 {
-  const { root, tools, routes } = await boot({ historiesInjection: { enabled: true } })
+  const { root, tools, routes } = await boot({})
   assert.equal(routes.length, 1, '配置端点应注册')
   const response = makeResponse()
   await routes[0].handler(makeRequest(), response)
@@ -253,7 +267,7 @@ function ok(message) {
     assert.equal(removed in document.historiesInjection, false, `${removed} 已从文档移除`)
   }
   assert.equal('policy' in document, false, 'policy 已整体删除')
-  assert.equal(document.historiesInjection.enabled, true)
+  assert.equal(document.historiesInjection.enabled, true, '0.7.1 起默认开启注入')
   assert.equal(document.historiesInjection.entries, 10)
   assert.equal(document.historiesInjection.days, 7)
   assert.equal(document.historiesInjection.maxChars, 4000)
@@ -276,7 +290,7 @@ function ok(message) {
   ok('配置文档：historiesInjection 四键、无 order/side/header/tail/policy；readEntries=30')
 }
 
-/* ---------------------------------- 2. 监听注册：默认关、开启后只挂一个 */
+/* ------------------------------ 2. 监听注册：默认开、显式配置后也只挂一个 */
 {
   const off = await boot({})
   assert.deepEqual(
@@ -285,7 +299,7 @@ function ok(message) {
     '默认仍注册五个工具',
   )
   assert.deepEqual(off.handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event'],
-    '默认关闭也挂 pre-step（只诊断，不写事件）+ session/event（退休旧块）')
+    '默认配置也挂 pre-step + session/event（注入与退休）')
   assert.equal(off.handlers[0].options?.global, true, '必须 global')
   assert.equal(off.handlers[1].options?.global, true, '必须 global')
   assert.deepEqual(off.warns, [], `默认配置不该有 warning：${off.warns.join(' | ')}`)
@@ -298,7 +312,7 @@ function ok(message) {
   assert.equal(on.handlers[1].options?.global, true, '必须 global')
   assert.equal(on.handlers.some((handler) => handler.name === 'llm/stream'), false, '没有 llm/stream 监听')
   await rm(on.root, { recursive: true, force: true })
-  ok('默认关闭也挂 global pre-step + session/event（不注入）；enabled:true 只有这两个，且没有 llm/stream')
+  ok('默认开启也挂 global pre-step + session/event；显式 enabled:true 只有这两个，且没有 llm/stream')
 }
 
 /* ------------------------- 3. 只有被截断的那一天才会出现「还有 n 条历史」 */

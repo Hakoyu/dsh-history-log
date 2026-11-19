@@ -281,6 +281,35 @@ assert('a write failure is titled 保存失败', saveBanner.title === '保存失
 assert('a write failure keeps the transport text', saveBanner.body === '保存失败：宿主拒绝')
 assert('the banner title is translated', api.__test.bannerFor({ phase: 'error', error: 'x' }, en).title === 'Could not load')
 
+// --- 10. 0.7.1 F6：保存竞态、NumberRow 重置与前端校验 -----------------------
+const docA = { ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, entries: 12 } }
+const docB = { ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, entries: 20 } }
+const snapshotA = JSON.stringify(docA)
+const clean = api.__test.mergeSavedDocument(
+  { phase: 'ready', draft: docA, saved: docA, source: 'http', error: null, notice: null, busy: true },
+  docB, snapshotA, 'http', '已保存',
+)
+assert('save 回填：草稿未变时整体采用服务端文档', JSON.stringify(clean.draft) === JSON.stringify(docB) && JSON.stringify(clean.saved) === JSON.stringify(docB) && clean.busy === false, JSON.stringify(clean.draft))
+const editedDuringFlight = { ...docA, dir: '.user-edited' }
+const raced = api.__test.mergeSavedDocument(
+  { phase: 'ready', draft: editedDuringFlight, saved: docA, source: 'http', error: null, notice: null, busy: true },
+  docB, snapshotA, 'http', '已保存',
+)
+assert('save 竞态：请求期间的新输入不被覆盖', raced.draft.dir === '.user-edited', JSON.stringify(raced.draft))
+assert('save 竞态：saved 仍更新为服务端文档', raced.saved.historiesInjection.entries === 20)
+assert('save 竞态：busy 复位且给出保存提示', raced.busy === false && raced.notice === '已保存')
+
+const lastNumber = { value: 10, resetEpoch: 0 }
+assert('NumberRow：值未变且代次未变 → 不同步', api.__test.shouldSyncNumberText(lastNumber, 10, 0) === false)
+assert('NumberRow：值变化 → 同步', api.__test.shouldSyncNumberText(lastNumber, 12, 0) === true)
+assert('NumberRow：恢复默认代次递增（值不变）→ 同步', api.__test.shouldSyncNumberText(lastNumber, 10, 1) === true)
+
+assert('前端校验：非法时间格式在本地被拒', /时间格式/.test(api.__test.validateDraft({ ...readyDocument, timeFormat: 'YYYY' }, zh) ?? ''))
+assert('前端校验：非法 IANA 时区在本地被拒', /时区/.test(api.__test.validateDraft({ ...readyDocument, timezone: 'Mars/Olympus' }, zh) ?? ''))
+assert('前端校验：合法默认文档通过', api.__test.validateDraft(readyDocument, zh) === null)
+const enabledField = api.__test.FIELDS.find((field) => field.id === 'enabled')
+assert('F1：注入开关 fallback 为 true（默认开启）', enabledField?.fallback === true, String(enabledField?.fallback))
+
 // --- report -----------------------------------------------------------------
 const failed = headers.filter((line) => line.startsWith('FAIL'))
 console.log(headers.join('\n'))

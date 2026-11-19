@@ -16,7 +16,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -205,6 +205,51 @@ async function main() {
     assert.equal(long.code, 'EINVAL', 'query 上限 200 字')
     assert.match(long.error.message, /query 过长（201 字）/)
     ok('4. 非法正则 / 空 query / 超长 query → ok:false + EINVAL')
+  }
+
+  /* 4b. ReDoS：明显灾难性回溯的写法直接拒绝，普通分组/交替/字符类/转义不受影响。
+   * R1 回归：量词藏在更深一层括号（((a+))+ / (((a+)))+ / ((a+))+$）也必须拒绝；
+   * (foo|bar)?、[+*]、a\+b 等安全写法必须放行。 */
+  {
+    for (const pattern of [
+      '(a+)+$',
+      '(a*)*',
+      '(a|a)+',
+      '**',
+      'a**',
+      '(a{2,})+',
+      '((a+))+',
+      '(((a+)))+',
+      '((a+))+$',
+    ]) {
+      const value = await search(world.tools, { query: pattern, regex: true })
+      assert.equal(value.ok, false, `${pattern} 应被拒绝`)
+      assert.equal(value.code, 'EINVAL', JSON.stringify(value))
+      assert.match(value.error.message, /灾难性回溯|连续量词/)
+      assert.match(
+        painted(world.tools, { query: pattern, regex: true }, value),
+        /^history_search 失败（EINVAL）：/,
+      )
+    }
+    const alternation = await search(world.tools, { query: '(beta|Alpha)', regex: true })
+    assert.equal(alternation.ok, true, JSON.stringify(alternation))
+    assert.equal(alternation.totalHits, 5, '普通交替分组不应被误伤（Alpha 1 + beta 4）')
+    const optionalGroup = await search(world.tools, { query: '(foo|bar)?alpha', regex: true })
+    assert.equal(optionalGroup.ok, true, '(foo|bar)? 只匹配一次，必须放行')
+    const plainOptional = await search(world.tools, { query: '(foo|bar)?', regex: true })
+    assert.equal(plainOptional.ok, true, '(foo|bar)? 是可选的普通分组，必须放行')
+    // 安全写法里 a\+b 需要真实命中，单独种一条含字面量 a+b 的记录。
+    const safeHost = await boot({})
+    await seedDay(safeHost.root, today, ['[20:01:00] 安全转义 a+b 示例'])
+    for (const pattern of ['[+*]', '\\+', 'a+?']) {
+      const value = await search(world.tools, { query: pattern, regex: true })
+      assert.equal(value.ok, true, pattern + ' 不属于危险构造，不应误伤：' + JSON.stringify(value))
+    }
+    const literalPlus = await search(safeHost.tools, { query: 'a\\+b', regex: true })
+    assert.equal(literalPlus.ok, true, JSON.stringify(literalPlus))
+    assert.equal(literalPlus.totalHits, 1, 'a\\+b 必须正常匹配字面量 a+b')
+    assert.ok(literalPlus.content.includes('a+b'), literalPlus.content)
+    ok('4b. ReDoS：嵌套量词/交替重复/连续量词/深层包装组拒绝；可选分组、[+*]、a\\+b、惰性量词照常')
   }
 
   /* 5. from/to：只扫窗口内的日期文件，计数也只算窗口内 */
@@ -476,6 +521,75 @@ async function main() {
     assert.deepEqual(anchored.hits.map((hit) => hit.date), [d1, d2])
     assert.equal(anchored.truncated.scan, 'days')
     ok('17. searchDays 生效：窗外不扫（scan=days）、from 替换窗口、to 是窗口终点、计数正确')
+  }
+
+  /* 18. 扫描中止：lines / budget 与 days 共存，paintSearch 给明确提示 */
+  {
+    const host = await boot({ search: { days: 2, maxLines: 1000 } })
+    await seedDay(host.root, shiftDate(today, -5), ['[09:00:00] 窗口外老记录'])
+    const rows = []
+    for (let index = 0; index < 1100; index += 1) {
+      rows.push('[10:' + String(index % 60).padStart(2, '0') + ':00] 行数用例 ' + index)
+    }
+    await seedDay(host.root, today, rows)
+
+    const value = await search(host.tools, { query: '行数用例' })
+    assert.equal(value.ok, true, JSON.stringify(value))
+    assert.equal(value.truncated.scan, 'lines', '实际中止原因优先于天数窗口')
+    assert.deepEqual(value.scans, ['days', 'lines'], JSON.stringify(value.scans))
+    const text = painted(host.tools, { query: '行数用例' }, value)
+    assert.match(text, /已达到扫描行数上限 1000 行，请缩小日期范围或调大 search\.maxLines/)
+
+    // budget：伪造时钟，让第一次预算检查就超过 5s
+    const realNow = Date.now
+    let fakeClock = 0
+    try {
+      Date.now = () => {
+        fakeClock += 6000
+        return fakeClock
+      }
+      const budget = await search(host.tools, { query: '行数用例' })
+      assert.equal(budget.ok, true, JSON.stringify(budget))
+      assert.equal(budget.truncated.scan, 'budget')
+      assert.deepEqual(budget.scans, ['days', 'budget'], JSON.stringify(budget.scans))
+      assert.match(
+        painted(host.tools, { query: '行数用例' }, budget),
+        /扫描超过 5 秒预算已提前停止，请缩小日期范围或改用关键词/,
+      )
+      // 0 命中时也要带上扫描被截断的提示，否则调用方会误以为查全了。
+      const none = await search(host.tools, { query: '绝不存在的关键词' })
+      assert.equal(none.totalHits, 0)
+      assert.equal(none.truncated.scan, 'budget')
+      assert.match(
+        painted(host.tools, { query: '绝不存在的关键词' }, none),
+        /没有找到「绝不存在的关键词」.*扫描超过 5 秒预算已提前停止/,
+      )
+    } finally {
+      Date.now = realNow
+    }
+    await rm(host.root, { recursive: true, force: true })
+    ok('18. 扫描中止：lines/budget 写进 truncated.scan 与 scans（可与 days 共存），渲染给出对应提示')
+  }
+
+  /* 19. 时间格式支持 `/` 分隔符（写入与旧行解析） */
+  {
+    const host = await boot({ timeFormat: 'HH/MM/SS' })
+    const added = await host.tools.get('history_add').execute({ text: '斜杠时间格式', time: '09:30:00' }, exec)
+    assert.equal(added.ok, true, JSON.stringify(added))
+    assert.match(added.line, /^\[09\/30\/00\] 斜杠时间格式$/, added.line)
+    const value = await search(host.tools, { query: '斜杠时间格式' })
+    assert.equal(value.totalHits, 1, JSON.stringify(value))
+    assert.equal(value.hits[0].hour, 9)
+    assert.equal(value.hits[0].minute, 30)
+    assert.equal(value.hits[0].second, 0)
+
+    const dayFile = join(host.root, '.historylogs', today + '.md')
+    await appendFile(dayFile, '[9/30/00] 手写斜杠行\n', 'utf8')
+    const handwritten = await search(host.tools, { query: '手写斜杠行' })
+    assert.equal(handwritten.totalHits, 1, '手写 [9/30/00] 也要能解析')
+    assert.equal(handwritten.hits[0].hour, 9)
+    await rm(host.root, { recursive: true, force: true })
+    ok('19. 时间格式 `/` 分隔符：history_add 写出 [09/30/00]，读取/检索也识别 [9/30/00]')
   }
 }
 

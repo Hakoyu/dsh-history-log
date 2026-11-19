@@ -169,14 +169,14 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
   assert.equal(get.json.settings.historiesInjection.enabled, true, 'settings 副本同源')
 
   const packageJson = JSON.parse(await readFile(join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(packageJson.version, '0.7.1', '目标版本必须是 0.7.1')
+  assert.equal(packageJson.version, '0.7.2', '目标版本必须是 0.7.2（读到的是本插件自己的 package.json）')
   assert.equal(packageJson.scripts?.test, 'node test/run-all.mjs', 'npm test 必须聚合全部探针')
 
   const clientSource = await readFile(join(ROOT, 'client.js'), 'utf8')
   const enabledField = /id: 'enabled',[\s\S]{0,400}?fallback: true/.exec(clientSource)
   assert.ok(enabledField, 'client.js 的 enabled 字段 fallback 必须是 true（面板默认开启）')
   await rm(root, { recursive: true, force: true })
-  ok('F1：GET 读回默认 enabled:true，package.json=0.7.1 + npm test，client.js fallback:true')
+  ok('F1：GET 读回默认 enabled:true，package.json=0.7.2 + npm test，client.js fallback:true')
 }
 
 /* ------------------------- 2. F2：ReDoS 拒绝与普通正则 --------------- */
@@ -513,6 +513,109 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
   assert.match(clientSource, /function isValidTimeZone/, '前端必须本地校验 IANA 时区')
   assert.match(clientSource, /TIME_FORMAT_RE/, '前端必须本地校验时间格式')
   ok('F6：client.js 含保存竞态回填、lastTried 复位、NumberRow resetEpoch、时区/时间格式校验')
+}
+
+/* ---------- 12. PLAN-08 F3：输入 id 集合有上限（逐步 claim 1100 个不同 id） ---------- */
+
+{
+  const session = {
+    id: 'session-review-input-cap',
+    header: {},
+    seq: 1,
+    append() {
+      throw new Error('空历史用例不应写 session.append')
+    },
+  }
+  const { root, handlers } = await boot({ historiesInjection: { enabled: true } }, { session })
+  const preStep = handlers.find((entry) => entry.name === 'agent/pre-step')?.handler
+  assert.ok(preStep, 'pre-step 监听必须存在')
+  const stepOnce = async (turn, id) => {
+    const claimed = [{
+      id,
+      role: 'user',
+      content: [{ type: 'text', text: '输入 ' + id }],
+      source: { kind: 'user' },
+    }]
+    return preStep(
+      {
+        turn,
+        step: 1,
+        messages: claimed,
+        signal: new AbortController().signal,
+        agent: { id: 'agent-review', session },
+      },
+      async () => ({ kind: 'enter', messages: [...claimed] }),
+    )
+  }
+  // 逐步 claim（每步 1 个新 id）符合真实宿主形态：claim 与随后落盘的同一条消息都落在 FIFO 窗口内。
+  for (let index = 0; index < 1100; index += 1) {
+    const decision = await stepOnce(index + 1, 'cap-' + index)
+    assert.equal(decision.messages.length, 1, '空历史不注入，决策里只有 claimed 输入')
+  }
+  let state = __historyState()
+  assert.equal(state.inputVersion, 1100, '1100 个不同 id 各计 1 次')
+  assert.equal(state.injectedVersion, 1100, '空历史检查后版本对齐')
+  assert.ok(state.inputIds <= 1024, 'inputIds.size 必须 <= 1024：' + state.inputIds)
+  assert.equal(state.inputIds, 1024, 'inputIds 只保留最近 1024 个 id（FIFO）')
+
+  // 最新 id 仍在窗口内：再次 claim 不推进版本（真去重）。
+  await stepOnce(5000, 'cap-1099')
+  state = __historyState()
+  assert.equal(state.inputVersion, 1100, '最新 id 必须仍被去重')
+  assert.equal(state.inputIds, 1024, '重复 id 不增加集合大小')
+  assert.equal(state.reason, 'no-new-input')
+
+  // 最老 id 已被 FIFO 淘汰：再次出现会重新计数（证明淘汰发生在最老端，而非随机删除或整体清空）。
+  await stepOnce(5001, 'cap-0')
+  state = __historyState()
+  assert.equal(state.inputVersion, 1101, '被淘汰的最老 id 再出现会重新计数')
+  assert.equal(state.inputIds, 1024, '集合大小仍被限制在 1024')
+  await rm(root, { recursive: true, force: true })
+  ok('PLAN-08 F3：逐步 claim 1100 个 id 后 inputIds=1024（FIFO）；最新 id 去重、最老 id 已淘汰重计')
+}
+
+/* -------- 13. PLAN-08 F4：无 id 的落盘白名单消息只更新 seq、不推进输入版本 ---------- */
+
+{
+  const { root, handlers } = await boot({ historiesInjection: { enabled: true } })
+  const session = { id: 'session-review-persisted-no-id', header: { cwd: root }, seq: 1 }
+  const onSessionEvent = handlers.find((entry) => entry.name === 'session/event')?.handler
+  assert.ok(onSessionEvent, 'session/event 监听必须存在')
+  const persisted = (seq, data) => onSessionEvent(session, { type: 'user/message', seq, data })
+
+  persisted(4, {
+    role: 'user',
+    content: [{ type: 'text', text: '没有 id 的落盘输入' }],
+    source: { kind: 'user' },
+  })
+  let state = __historyState()
+  assert.equal(state.inputVersion, 0, '无 id 消息没有去重键，不能推进 inputVersion（否则 claim+落盘会算两次）')
+  assert.equal(state.injectedVersion, 0)
+  assert.equal(state.inputIds, 0)
+  assert.equal(state.inputSeq, 4, 'surface 侧的 seq 诊断仍要更新')
+
+  // 正对照：同一条路径上带 id 的消息仍然计数，并且同 id 再落盘只算一次。
+  persisted(5, {
+    id: 'persisted-1',
+    role: 'user',
+    content: [{ type: 'text', text: '带 id 的落盘输入' }],
+    source: { kind: 'user' },
+  })
+  state = __historyState()
+  assert.equal(state.inputVersion, 1, '带 id 的白名单消息照常计数')
+  assert.equal(state.inputSeq, 5)
+  assert.equal(state.inputIds, 1)
+  persisted(6, {
+    id: 'persisted-1',
+    role: 'user',
+    content: [{ type: 'text', text: '同一 id 再次落盘' }],
+    source: { kind: 'user' },
+  })
+  state = __historyState()
+  assert.equal(state.inputVersion, 1, '同一 id 落盘两次只算一次')
+  assert.equal(state.inputSeq, 6, 'seq 诊断仍推进到最新事件')
+  await rm(root, { recursive: true, force: true })
+  ok('PLAN-08 F4：无 id 的落盘白名单消息只更新 inputSeq、不推进 inputVersion；带 id 仍按 id 去重')
 }
 
 await rm(DSH_HOME, { recursive: true, force: true })

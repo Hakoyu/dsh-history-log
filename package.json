@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-history-log",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "description": "Turn-by-turn history for a DSH workspace: .historylogs records, a <historylogs> block injected on new input, history_add/history_read/history_list/history_search/history_status, and a settings panel.",
   "type": "module",

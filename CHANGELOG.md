@@ -1,5 +1,14 @@
 # CHANGELOG — dsh-history-log
 
+## 0.7.2
+
+**复审报告 §4 的 4 项补修**（PLAN-08）：对外配置、工具参数与 0.7.1 的行为保持不变，只修漏判与计数问题。
+
+1. **空历史推进 / 重复收集（P1）**：`injectBlock` 与 `syncBlock` 的 `!block` 分支在 `enabled` 时执行 `markInputInjected`——**空历史本轮检查过即视为已处理，不补注**：同一 turn 的后续 step 直接走 `same-turn`，不会因为本步模型写了 `history_add` 就在下一步突然补注；`no-system-head` 与关闭注入（`!enabled`）仍不推进，前者等系统头出现后还有注入机会，后者要保证关闭期间到达的输入在重新打开开关之后仍算「有新输入」。`syncBlock` 新增 `{ collectInputs = true }` 选项，`injectBlock` 的 append 降级路径传 `false`，每个 step 只收集一次 claimed 输入——没有 `id` 的消息不再被两条路径各记一次。
+2. **`{n}` 固定重复与 `a?+`（P2）**：`dangerousRegexReason` 改按 `/^\{(\d+)(?:,(\d*))?\}$/` 统一解析 `{m}` / `{m,n}` / `{m,}`、按**上界**判大范围重复（`(a+){30}`、`(a{10})+`、`(a{2,}){20}`、`(a+){2}` 现均拒绝，`(ab){2}` / `a{1,1}` 放行）；所有合法量词统一进入量词态，`a?+` / `a?*` / `a{0,1}+` 报「连续量词」，`a??` / `a{0,1}?` 仍是合法惰性量词。
+3. **`inputIds` 上限（P2）**：新增 `INPUT_ID_CAP = 1024`，`recordInput` 在新增前按 Set 插入序 FIFO 淘汰最老 id（claim 与落盘只隔一个 step，近期窗口足够对账）；`__historyState()` 增加只读诊断字段 `inputIds`（当前 id 集合大小），`__stateSizes()` 未改。
+4. **注释与无 id 对账（P3）**：`searchHistory` 注释里的 `truncated.scans` 改为顶层 `scans`；`session/event` 上**没有 `id`** 的落盘白名单消息只更新 surface 侧 `lastInputSeq`、**不推进** `inputVersion`（没有去重键，推进它等于把 claim 与落盘的同一条消息记两次）。
+
 ## 0.7.1
 
 **行为变更：自动历史注入正式默认开启**——`historiesInjection.enabled` 默认 `true`，客户端 fallback、告警文案、README、locale、`cordis.patch.yml` 与两份探针同步。

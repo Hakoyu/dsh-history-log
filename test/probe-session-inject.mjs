@@ -1571,4 +1571,115 @@ const REAL_76_TURNS = [
   ok('真实 76-turn 回放：总注入 72=有输入 turn 72；turn 10/12/16/75 全 no-new-input、不退休、旧块原位；turn 74 注入')
 }
 
+/* -------- 35. PLAN-08 F1 空历史：step1 empty 且版本对齐；step2 same-turn、无事件 --- */
+
+{
+  const { root, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-empty-history', root)
+  const claimed = claimInput('user', '空历史第一轮输入')
+  const before = session.seq
+  const decision = await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimed] })
+  assert.deepEqual(decision, { kind: 'enter', messages: [claimed] }, '空历史不注入任何块')
+  assert.equal(injected(decision).length, 0)
+  assert.equal(__historyState().reason, 'empty', '空历史分支的 reason 仍是 empty')
+  const state = __historyState()
+  assert.equal(state.inputVersion, 1, 'claimed 输入计入版本 1')
+  assert.equal(state.injectedVersion, 1, '检查过即视为已处理：空历史也必须推进 injectedVersion')
+  assert.equal(state.inputVersion, state.injectedVersion, '空历史检查后两个版本必须对齐')
+  assert.equal(live(session).length, 0, '表面没有任何块')
+  assert.deepEqual(developerEvents(session), [], '没有旧块可退休')
+  assert.equal(session.seq, before + 5, '只留下宿主自己的 turn/start、step/start、输入、step/end、turn/end')
+
+  const eventsAfterFirst = session.seq
+  const step2 = await runStep({ handlers }, session, {
+    turn: 1,
+    stepNumber: 2,
+    turnStart: false,
+    endTurn: true,
+  })
+  assert.deepEqual(step2, { kind: 'enter', messages: [] }, '同 turn 第 2 步不补注')
+  assert.equal(__historyState().reason, 'same-turn', '版本已对齐 → 第 2 步走 same-turn 快路径')
+  assert.equal(__historyState().inputVersion, 1, '第 2 步没有新输入')
+  assert.equal(__historyState().injectedVersion, 1)
+  assert.equal(live(session).length, 0, '同 turn 不出现块')
+  assert.deepEqual(developerEvents(session), [], 'same-turn 不写退休事件')
+  // pendingBySession 不对外暴露；它「不存在」的可观察后果是本步不追加消息、不写任何事件。
+  assert.equal(session.seq, eventsAfterFirst + 3, '第 2 步只留下 step/start、step/end、turn/end')
+  await rm(root, { recursive: true, force: true })
+  ok('PLAN-08 F1 空历史：step1 reason=empty 且 inputVersion==injectedVersion；step2 same-turn、无事件、无 pending 后果')
+}
+
+/* ------ 36. PLAN-08 F1 空历史 + 同 turn history_add：仍 same-turn，不在下一步补注 ----- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-empty-history-add', root)
+  const firstClaimed = claimInput('user', '空历史时的第一问')
+  const first = await runStep({ handlers }, session, {
+    turn: 1,
+    stepNumber: 1,
+    claimed: [firstClaimed],
+    endTurn: false,
+  })
+  assert.deepEqual(first, { kind: 'enter', messages: [firstClaimed] })
+  assert.equal(__historyState().reason, 'empty')
+
+  // 模型在空历史这一步里写了流水：下一步不能因为「现在有内容了」就补注。
+  const afterFirst = session.seq
+  const added = await call(tools, session, 'history_add', { text: '空历史同轮补写的流水', time: '09:50:00' })
+  assert.equal(added.ok, true, JSON.stringify(added))
+  const step2 = await runStep({ handlers }, session, { turn: 1, stepNumber: 2, turnStart: false, endTurn: true })
+  assert.deepEqual(step2, { kind: 'enter', messages: [] }, '同 turn 第 2 步仍不注入')
+  assert.equal(__historyState().reason, 'same-turn', '空历史已推进版本 → 第 2 步 same-turn')
+  assert.equal(__historyState().inputVersion, 1)
+  assert.equal(__historyState().injectedVersion, 1)
+  assert.equal(live(session).length, 0, '同 turn 不补注，表面没有块')
+  assert.deepEqual(developerEvents(session), [])
+  assert.equal(session.seq, afterFirst + 3, '第 2 步只留下 step/start、step/end、turn/end')
+
+  // 正对照：下一 turn 有新输入时必须注入，且带上本轮刚写的流水（证明 add 真实生效）。
+  const nextClaim = claimInput('user', '下一轮的新输入')
+  const next = await runStep({ handlers }, session, { turn: 2, stepNumber: 1, claimed: [nextClaim] })
+  const block = injected(next)[0]
+  assert.ok(block, '下一轮必须正常注入：' + JSON.stringify(next))
+  assert.match(textOf(block), /空历史同轮补写的流水/, '注入内容必须包含同轮补写的流水')
+  assert.equal(__historyState().reason, 'injected')
+  assert.equal(live(session).length, 1)
+  await rm(root, { recursive: true, force: true })
+  ok('PLAN-08 F1 空历史 + 同 turn history_add：step2 仍 same-turn、不补注、表面无块；下一轮恢复注入且含新流水')
+}
+
+/* ---- 37. PLAN-08 F1 重复收集：L1 降级 appendFallback 对无 id claimed 只计一次 ---- */
+
+{
+  const plugin = await freshPlugin()
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } }, plugin)
+  const session = fakeSession('session-append-no-id', root)
+  // 先制造 L1 降级（宿主不提供 payload.messages）：此刻还没有 claimed 输入可记。
+  const downgrade = await preStep({ handlers }, session, { omitMessages: true })
+  assert.deepEqual(downgrade, { kind: 'enter', messages: [] })
+  assert.equal(plugin.__historyState().mode, 'append', 'L1 后应降级为 append')
+  await call(tools, session, 'history_add', { text: '回退路径的无 id 输入', time: '09:51:00' })
+
+  // 降级后同一批 claimed 消息没有 id：injectBlock 记一次，appendFallback 不得再收集一次。
+  const noIdClaim = {
+    role: 'user',
+    content: [{ type: 'text', text: '无 id 的 claimed 输入' }],
+    source: { kind: 'user' },
+  }
+  const decision = await preStep({ handlers }, session, { turn: 2, stepNumber: 1, claimed: [noIdClaim] })
+  assert.deepEqual(decision, { kind: 'enter', messages: [noIdClaim] }, 'append 路决策形状不变')
+  const state = plugin.__historyState()
+  assert.equal(state.inputVersion, 1, '同一批无 id claimed 消息只能计 1 次输入（重复收集会变成 2）')
+  assert.equal(state.injectedVersion, 1, '注入后基线推进到 1')
+  assert.equal(state.inputIds, 0, '没有 id 不进入 inputIds 集合')
+  assert.equal(state.claims, 1, '本步只 claim 了 1 条消息')
+  assert.equal(state.claimInputs, 1, '本步只新增 1 条输入')
+  assert.equal(state.reason, 'appended')
+  assert.equal(state.mode, 'append')
+  assert.equal(live(session).length, 1, 'append 块恰好写一次')
+  await rm(root, { recursive: true, force: true })
+  ok('PLAN-08 F1 重复收集：L1 降级 appendFallback 对同一批无 id claimed 只计 1 次（inputVersion=1）')
+}
+
 console.log('\n' + passed.length + ' session-inject probes passed')

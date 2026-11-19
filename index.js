@@ -1241,12 +1241,21 @@ function dangerousRegexReason(pattern) {
         }
         body = match[0]
         index += body.length - 1
-        const bounds = /^\{\d+,(\d*)\}$/.exec(body)
-        repeat = bounds !== null && (bounds[1] === '' || Number(bounds[1]) >= 2)
+        // {m} / {m,n} / {m,} 都是量词，统一按「上界」判断是否大范围重复：
+        // {m} 的上界就是 m，{m,n} 取 n，{m,} 没有上界（Infinity）。此前只认
+        // 带逗号的 {m,n}，(a+){30}、(a{10})+ 这类固定重复因此绕过了检查。
+        const bounds = /^\{(\d+)(?:,(\d*))?\}$/.exec(body)
+        let upper = 1
+        if (bounds !== null) {
+          if (bounds[2] === undefined) upper = Number(bounds[1])
+          else if (bounds[2] === '') upper = Infinity
+          else upper = Number(bounds[2])
+        }
+        repeat = upper === Infinity || upper >= 2
       }
       if (quantified) {
         if (char === '?' && lazy === false) {
-          // a+? 是合法的惰性量词，不算连续量词。
+          // a+? 是合法的惰性量词，a?? 同理，都不算连续量词。
           lazy = true
           continue
         }
@@ -1256,14 +1265,13 @@ function dangerousRegexReason(pattern) {
         return '分组内已含量词或交替，分组整体又重复匹配（' + JSON.stringify(body) + '）；'
           + '大范围日志上会灾难性回溯，请改用关键词或简化正则'
       }
-      if (repeat) {
-        if (groups.length > 0) groups[groups.length - 1].repeat = true
-        quantified = true
-        lazy = false
-      } else {
-        quantified = false
-        lazy = false
-      }
+      // 合法量词（含 ?、{1}、{0,1} 这类只匹配 0/1 次的）一律进入「量词态」：
+      // 紧随其后的 + / * / {m,n} 因此是连续量词（a?+、a?*、a{0,1}+ 都拒），而
+      // 单个 ? 仍然只是惰性修饰（a??、a{0,1}? 合法）。只有大范围重复才把标记
+      // 传播给所在分组，供外层量词做嵌套检查。
+      if (repeat && groups.length > 0) groups[groups.length - 1].repeat = true
+      quantified = true
+      lazy = false
       atom = null
       continue
     }
@@ -1283,7 +1291,7 @@ function dangerousRegexReason(pattern) {
  * 扫描范围：从 `to`（缺省为今天）往前最多 `searchDays` 个自然日——显式 `from`
  * 表示“再往前找”，会替换这个窗口；同时限制读取的文件总行数 `searchMaxLines`
  * 与总耗时 `SEARCH_BUDGET_MS`。三种中止原因都写进 `truncated.scan`（实际中止
- * 原因）与 `truncated.scans`（可多项共存），不静默截断：`totalHits` 只是扫描
+ * 原因）与顶层 `scans`（可多项共存），不静默截断：`totalHits` 只是扫描
  * 范围内的命中数。
  *
  * 预算只在「行与行之间」（每 512 行一次）以及每个文件读完后检查：单次
@@ -1699,7 +1707,8 @@ let lastAdmittedSeq = null
  *
  *   - `inputVersion`：累计观察到的不同输入 id 数（claimed 或落盘都算，id 去重）。
  *   - `injectedVersion`：已经注入（或确认无需重复注入）到的 `inputVersion`。
- *   - `inputIds`：已计数的消息 id 集合，保证 claim 与随后落盘的同一条消息只算一次。
+ *   - `inputIds`：已计数的消息 id 集合（上限 INPUT_ID_CAP，FIFO 淘汰），保证 claim
+ *     与随后落盘的同一条消息只算一次。
  *   - `lastClaimKey` / `lastClaimCount`：最近一次 pre-step 的 claimed 指纹与条数（诊断）。
  *   - `lastInputSeq` / `injectedInputSeq`：surface 侧诊断（落盘输入事件的 seq）。
  *
@@ -1714,6 +1723,7 @@ const lastInput = {
   injectedSeq: -1,
   inputVersion: 0,
   injectedVersion: 0,
+  inputIds: 0,
   claims: 0,
   claimInputs: 0,
 }
@@ -1737,6 +1747,13 @@ const INPUT_KINDS = new Set([
   'webhook',
 ])
 
+/**
+ * `inputIds` 只保留最近的输入 id：claim（pre-step 的 payload.messages）与落盘
+ * （session/event 的 user/message）发生在同一个 step 内，间隔极短，1024 条的
+ * FIFO 窗口足够对账；不设上限会让长会话的 Set 无限增长。
+ */
+const INPUT_ID_CAP = 1024
+
 /** 把状态同步到模块级诊断快照（__historyState 只能读取「最后处理过的会话」）。 */
 function syncInputSnapshot(state) {
   lastInput.inputSeq = state.lastInputSeq
@@ -1745,6 +1762,7 @@ function syncInputSnapshot(state) {
   lastInput.injectedVersion = state.injectedVersion
   lastInput.claims = state.lastClaimCount
   lastInput.claimInputs = state.lastClaimInputs
+  lastInput.inputIds = state.inputIds.size
 }
 
 /**
@@ -1775,6 +1793,12 @@ function recordInput(state, { id, kind }) {
   if (typeof kind !== 'string' || !INPUT_KINDS.has(kind)) return false
   if (typeof id === 'string' && id) {
     if (state.inputIds.has(id)) return false
+    // 到上限先删「最早插入」的 id（Set 保持插入序，按 FIFO 淘汰）：窗口外的老 id
+    // 若再次出现会重新计数，但 claim 与落盘只隔一个 step，对账永远落在窗口内。
+    if (state.inputIds.size >= INPUT_ID_CAP) {
+      const oldest = state.inputIds.values().next()
+      if (oldest.done !== true) state.inputIds.delete(oldest.value)
+    }
     state.inputIds.add(id)
   }
   state.inputVersion += 1
@@ -2309,14 +2333,24 @@ function onSessionEvent(session, event, warn) {
       const seq = typeof event.seq === 'number'
         ? event.seq
         : (typeof session.seq === 'number' ? session.seq - 1 : state.lastInputSeq)
-      // 与 pre-step 的 claim 按 id 对账：claim 已计入的 id 不再推进版本，只补上
-      // surface 侧 seq 诊断；若该版本已注入，injectedSeq 同步跟进。
-      const added = recordInput(state, { id: data?.id, kind })
-      if (seq > state.lastInputSeq) state.lastInputSeq = seq
-      if (!added && state.injectedVersion >= state.inputVersion) {
-        state.injectedInputSeq = state.lastInputSeq
+      const id = typeof data?.id === 'string' ? data.id : ''
+      if (id === '') {
+        // 没有 id 的落盘消息无法与 pre-step 的 claim 对账：recordInput 没有去重键，
+        // 每见到一次就推进一个版本，等于把 claim 与落盘的同一条消息记成两次。
+        // 真实宿主与 L1 降级夹具的落盘输入消息都带 id，因此这里只更新 surface 侧
+        // seq 诊断，不推进 inputVersion。
+        if (seq > state.lastInputSeq) state.lastInputSeq = seq
+        syncInputSnapshot(state)
+      } else {
+        // 与 pre-step 的 claim 按 id 对账：claim 已计入的 id 不再推进版本，只补上
+        // surface 侧 seq 诊断；若该版本已注入，injectedSeq 同步跟进。
+        const added = recordInput(state, { id, kind })
+        if (seq > state.lastInputSeq) state.lastInputSeq = seq
+        if (!added && state.injectedVersion >= state.inputVersion) {
+          state.injectedInputSeq = state.lastInputSeq
+        }
+        syncInputSnapshot(state)
       }
-      syncInputSnapshot(state)
     }
   }
 
@@ -2455,7 +2489,9 @@ function injectBlock(ctx, settings, payload, decision, warn) {
   collectClaimedInputs(input, payload?.messages)
 
   const appendFallback = () => {
-    syncBlock(ctx, settings, agent, payload, warn)
+    // 本函数上面已经 claim 过本轮输入；这里必须关掉 syncBlock 的再次收集，
+    // 否则没有 id 的 claimed 消息会在同一个 step 里被记成两次输入。
+    syncBlock(ctx, settings, agent, payload, warn, { collectInputs: false })
     return decision
   }
 
@@ -2534,6 +2570,11 @@ function injectBlock(ctx, settings, payload, decision, warn) {
   lastAdmittedSeq = null
 
   if (!block) {
+    // 空历史（或关闭注入）的语义：本步已经检查过，按「检查过即视为已处理」推进
+    // 输入基线，同一 turn 的后续 step 因此直接走 same-turn，不会因为本步模型写了
+    // history_add 就在下一步突然补注。关闭注入（!enabled）时不推进：关闭期间到达
+    // 的输入要在重新打开开关之后仍被判为「有新输入」。
+    if (enabled) markInputInjected(input)
     // Nothing to inject this pass — but the old blocks still have to go:
     // switching injection off clears the surface instead of keeping a stale
     // copy around.
@@ -2580,6 +2621,10 @@ function injectBlock(ctx, settings, payload, decision, warn) {
  * ran and only for `enter` decisions. The host fires that event once per model
  * step, but the block is wanted **once per user turn**, so the rules are:
  *
+ * `injectBlock` 在进入本函数前已经收集过本轮 claimed 输入（`payload.messages`），
+ * 所以它的 appendFallback 传 `collectInputs: false`：同一个 step 里只收集一次，
+ * 没有 id 的消息才不会被重复计数；直接调用（没有 pre-step 记账）时默认仍会收集。
+ *
  *   1. subagent (`delegationDepth`/`subagentDepth` > 0) → untouched;
  *   2. no `session.append` → one warning, no injection, never a fallback to
  *      request rewriting;
@@ -2607,7 +2652,7 @@ function injectBlock(ctx, settings, payload, decision, warn) {
  * instead. Replacing the old node *in the same append* also means a throwing
  * append cannot lose the only visible block: the old one simply stays.
  */
-function syncBlock(ctx, settings, agent, payload, warn) {
+function syncBlock(ctx, settings, agent, payload, warn, { collectInputs = true } = {}) {
   if (subagentDepth(agent) > 0) {
     noteSync('subagent', 0)
     return
@@ -2630,10 +2675,12 @@ function syncBlock(ctx, settings, agent, payload, warn) {
   const turn = payload?.turn
   const enabled = settings.historiesInjectionEnabled === true
   // 输入闸（与 injectBlock 同一套判据）：有新输入才允许写；同 turn 快路径也必须
-  // 先看输入版本，否则同 turn 内后到的输入永远拿不到注入。这里再收集一次是幂等的
-  // （id 去重），保证单独走 append 路径时也有 claimed 输入。
+  // 先看输入版本，否则同 turn 内后到的输入永远拿不到注入。从 injectBlock 的
+  // appendFallback 进来时那边已经收集过本轮 claimed 输入（collectInputs:false）；
+  // 直接调用本函数（没有 pre-step 记账）时才自己收集，保证有 claimed 输入可用。
+  // 只有收集一次才不会把没有 id 的消息重复计数（id 去重对它无效）。
   const input = inputStateOf(session)
-  collectClaimedInputs(input, payload?.messages)
+  if (collectInputs) collectClaimedInputs(input, payload?.messages)
   const hasNewInput = input.inputVersion > input.injectedVersion
   if (turn !== undefined) {
     const previous = injectionTurnState.get(session)
@@ -2658,6 +2705,9 @@ function syncBlock(ctx, settings, agent, payload, warn) {
   const block = enabled ? historyBlockSync(ctx, settings, agent, warn) : ''
 
   if (!block) {
+    // 与 injectBlock 同一语义：本轮已经检查过（空渲染也算「已处理」），推进输入
+    // 基线，后续 step 因此走 same-turn / no-new-input；关闭注入时不推进。
+    if (enabled) markInputInjected(input)
     // Nothing to inject this pass, so nothing is written — a switch-off (or an
     // empty render) must never append a retirement event again. An existing
     // block stays on the surface until a later pass with content replaces it.
@@ -3562,6 +3612,7 @@ export function __resetState() {
   lastInput.injectedSeq = -1
   lastInput.inputVersion = 0
   lastInput.injectedVersion = 0
+  lastInput.inputIds = 0
   lastInput.claims = 0
   lastInput.claimInputs = 0
   lastRetire.at = 0
@@ -3601,6 +3652,8 @@ export function __historyState() {
     injectedSeq: lastInput.injectedSeq,
     inputVersion: lastInput.inputVersion,
     injectedVersion: lastInput.injectedVersion,
+    /* inputIds：已计数输入 id 集合的当前大小，受 INPUT_ID_CAP 限制（诊断用）。 */
+    inputIds: lastInput.inputIds,
     claims: lastInput.claims,
     claimInputs: lastInput.claimInputs,
   }

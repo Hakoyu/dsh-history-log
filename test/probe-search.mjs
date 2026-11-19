@@ -591,6 +591,36 @@ async function main() {
     await rm(host.root, { recursive: true, force: true })
     ok('19. 时间格式 `/` 分隔符：history_add 写出 [09/30/00]，读取/检索也识别 [9/30/00]')
   }
+
+  /* 20. {n} 量词与连续量词：固定重复/嵌套重复拒绝，{1}/{0,1}/惰性量词放行 */
+  {
+    // 只认带逗号的 {m,n} 是漏洞：固定次数 {m}、无上界 {m,} 同样是「分组整体重复」，
+    // (a+){30} / (a{2,}){20} / (a{10})+ / (a+){2} 都要按嵌套量词拒绝。
+    for (const pattern of ['(a+){30}$', '(a{2,}){20}$', '(a{10})+', '(a+){2}']) {
+      const value = await search(world.tools, { query: pattern, regex: true })
+      assert.equal(value.ok, false, `${pattern} 必须被拒绝：${JSON.stringify(value)}`)
+      assert.equal(value.code, 'EINVAL', JSON.stringify(value))
+      assert.match(value.error.message, /分组内已含量词/, pattern + ' 应报嵌套量词：' + value.error.message)
+      assert.match(
+        painted(world.tools, { query: pattern, regex: true }, value),
+        /^history_search 失败（EINVAL）：/,
+      )
+    }
+    // 合法的 ? / {0,1} 也是量词态：紧随其后的 + / * 是连续量词（a?+、a?* 必拒）。
+    for (const pattern of ['a?+', 'a?*']) {
+      const value = await search(world.tools, { query: pattern, regex: true })
+      assert.equal(value.ok, false, `${pattern} 必须被拒绝：${JSON.stringify(value)}`)
+      assert.equal(value.code, 'EINVAL', JSON.stringify(value))
+      assert.match(value.error.message, /连续量词/, pattern + ' 应报连续量词：' + value.error.message)
+    }
+    // 安全对照：普通分组整体 {2}、恰好 1 次 {1,1}、惰性 ? 都必须照常放行。
+    for (const pattern of ['((ab)){2}', 'a{1,1}', 'a??', 'a{0,1}?']) {
+      const value = await search(world.tools, { query: pattern, regex: true })
+      assert.equal(value.ok, true, `${pattern} 不是危险构造，不应误伤：${JSON.stringify(value)}`)
+      assert.equal(value.mode, 'regex', JSON.stringify(value))
+    }
+    ok('20. {n}：固定/嵌套重复 EINVAL，a?+/a?* 连续量词；((ab)){2}/a{1,1}/a??/a{0,1}? 放行')
+  }
 }
 
 try {

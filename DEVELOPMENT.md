@@ -158,13 +158,21 @@ timeFormat: HH/MM/SS   # 例如 [20/41/07]（0.7.1 起实现与文档一致）
 提示「改用关键词或简化正则」，不会进入匹配：
 
 - 分组内含量词或交替，且分组后紧跟量词（`(a+)+`、`(a|a)*`、`(\w+){2,}`）；
-- 连续量词（`**`、`*+`、`+*`、`?*` 等明显写错的组合）；
+- `{m}` / `{m,n}` / `{m,}` 统一按**上界**判大范围重复（0.7.2）：`{m}` 的上界是 `m`、`{m,n}`
+  取 `n`、`{m,}` 视为无穷，上界 ≥ 2（含无穷）算重复。所以 `(a+){30}`、`(a{10})+`、
+  `(a{2,}){20}`、`(a+){2}` 都拒，`(ab){2}`、`a{1,1}` 照常放行——0.7.1 只认带逗号的
+  `{m,n}`，`{m}` 这类固定重复因此整体绕过了检查；
+- 连续量词（`**`、`*+`、`+*`、`?*` 等明显写错的组合）：所有合法量词（含 `?`、`{1}`、
+  `{0,1}`）都会进入「量词态」，`a?+`、`a?*`、`a{0,1}+` 同样报「连续量词」；单个 `?` 只当
+  惰性修饰，`a??`、`a{0,1}?` 合法（0.7.2 修掉 `a?+` 漏判）；
 - 括号失衡等真正非法的写法：仍由 `new RegExp` 编译报错兜底，同样 `EINVAL`。
 
 这是「拒绝典型灾难性回溯写法」的静态规则，不做回溯隔离或子进程执行；合法但复杂的
 正则仍可能较慢，所以还有第二道限额：`SEARCH_BUDGET_MS = 5000`（内置常量，**不新增
 配置键**）。扫描循环每读完一个日期文件、以及每 512 行检查一次 `Date.now() - started`，
-超预算即 `break`，`truncated.scan = 'budget'`。路径安全也做了收敛：根目录 `realpath`
+超预算即 `break`，`truncated.scan = 'budget'`。预算**只在行与行之间**（以及文件之间）生效：
+单次 `RegExp.test` 是同步调用、无法中途打断，所以灾难性回溯首先由上面的静态拒绝兜底，
+`SEARCH_BUDGET_MS` 只给整个扫描读取封顶。路径安全也做了收敛：根目录 `realpath`
 缓存一次，日期文件先 `lstat`，非软链直接用已校验目录下的路径读取，只有软链才再走
 `assertInside`。
 
@@ -354,8 +362,8 @@ plugin_manager install_bundle target="D:\\DSH\\dsh-history-log"
 
 改过源码后 `replace: true` 仍可能报 `already-installed`（本地包的安装身份是
 源目录，不是版本号）。此时先 `plugin_manager remove_bundle target="@local/dsh-history-log"`
-再安装；或者先把 `package.json` 的版本号加一（当前版本 **0.7.1**；0.1.0 → 0.2.0 →
-0.3.0 → 0.4.0 → 0.4.1 → 0.5.0 → 0.5.1 → 0.5.2 → 0.5.3 → 0.5.4 → 0.5.5 → 0.6.1 → 0.6.2 → 0.7.0 → 0.7.1 都是这样升的）。安装会把新版本
+再安装；或者先把 `package.json` 的版本号加一（当前版本 **0.7.2**；0.1.0 → 0.2.0 →
+0.3.0 → 0.4.0 → 0.4.1 → 0.5.0 → 0.5.1 → 0.5.2 → 0.5.3 → 0.5.4 → 0.5.5 → 0.6.1 → 0.6.2 → 0.7.0 → 0.7.1 → 0.7.2 都是这样升的）。安装会把新版本
 复制成新的 generation，`profiles/web/node_modules/@local/dsh-history-log` 随即指向它；
 **正在运行的进程仍用旧 generation，重启 DSH 后才加载新代码**。
 
@@ -497,7 +505,7 @@ append `user/message`（`dsh-agent-loop/src/agent.ts`），所以闸门的主依
 | --- | --- |
 | `inputVersion` | 累计观察到的不同输入 id 数（claim 与落盘都算，按 id 去重） |
 | `injectedVersion` | 已经注入（或确认无需重复注入）到的 `inputVersion` |
-| `inputIds` | 已计数的消息 id 集合，保证 claim 与随后落盘的同一消息只算一次 |
+| `inputIds` | 已计数的消息 id 集合（上限 `INPUT_ID_CAP = 1024`，按插入序 FIFO 淘汰最老 id），保证 claim 与随后落盘的同一消息只算一次 |
 | `lastClaimKey` / `lastClaimCount` / `lastClaimInputs` | 最近一次 pre-step 的 claimed 指纹、条数、其中新增白名单输入数（诊断） |
 | `lastInputSeq` / `injectedInputSeq` | surface 侧诊断（落盘输入事件的 seq），不参与闸门判定 |
 
@@ -549,8 +557,19 @@ turn；被挡下的只有 5 个空输入 turn（其中 4 个实测就是「只�
   恢复会话后的第一次注入要等真正的输入到来；比较前统一归一，不让 `null` 参与。
 - **推进时机**：注入成功后 `injectedVersion = inputVersion`（`markInputInjected`）——
   message-decision 路径在 `return { ...decision, messages: [...] }` 之前，append 路径在
-  `session.append` 成功之后。`no-system-head` / `error` / `empty` 都**不推进**，否则会白白
-  丢掉一次注入机会。随后落盘的同一 `id` 若属于已注入版本，`injectedInputSeq` 同步跟进。
+  `session.append` 成功之后。`no-system-head` / `error` 都**不推进**，否则会白白丢掉一次
+  注入机会。随后落盘的同一 `id` 若属于已注入版本，`injectedInputSeq` 同步跟进。
+- **空历史：本轮检查过即视为已处理，不补注**（0.7.2，PLAN-08 §2 F1）：`enabled` 且渲染为空
+  （`!block`）时同样 `markInputInjected`——本步已经检查过流水，同一 turn 的后续 step 直接走
+  `same-turn`，不会因为本步模型写了 `history_add` 就在下一步突然补注。关闭注入（`!enabled`）
+  时**不推进**：关闭期间到达的输入要在重新打开开关之后仍被判为「有新输入」；
+  `no-system-head` 也不推进（系统头稍后出现，下一轮仍有注入机会）。渲染为空但有旧块时仍按
+  原规则退休清空（`retired-only`），基线一起推进。
+- **每个 step 只收集一次 claimed 输入**（0.7.2，PLAN-08 §2 F1）：`injectBlock` 在 pre-step
+  开头 `collectClaimedInputs(input, payload?.messages)`，降级路径再进 `syncBlock` 时由
+  `syncBlock(..., { collectInputs = true } = {})` 的开关跳过第二次收集（`appendFallback` 传
+  `{ collectInputs: false }`）——没有 `id` 的消息无法按 id 去重，收集两次就等于把同一批 claim
+  记成两次输入。只有直接调用 `syncBlock`（没有 pre-step 记账）时才由它自己收集。
 - **内容签名（第二道闸）**：渲染文本与 `liveInjections(session).at(-1)?.text` 完全相同时
   跳过，记 `unchanged-content` 并**推进** `injectedVersion`（否则每个 step 都会重算）。
   message-decision 与 append 两条路径都用同一个诊断名。`liveInjections` 按 `source.kind`
@@ -638,7 +657,7 @@ turn；被挡下的只有 5 个空输入 turn（其中 4 个实测就是「只�
   「加载失败」横幅（`role="alert"`），正文是两行原因（`未安装 configForms 服务` /
   `插件配置端点 /history-log/api：…`），旁边有「重试」——不会退化成空表格。
 
-## 实现细节（0.7.1）
+## 实现细节（0.7.1 / 0.7.2）
 
 ### 模块级状态与 `__resetState()`
 
@@ -660,10 +679,17 @@ turn；被挡下的只有 5 个空输入 turn（其中 4 个实测就是「只�
 | `injectionTurnStateRegistry` | FinalizationRegistry | **不重建**：旧注册仍会回调，计数用 `Math.max(0, …)` 兜底 |
 | `messageDecisionMode` | `unknown` / `messages` / `append` | `'unknown'` |
 | `pendingBySession` / `openBySession` | 退休计划、打开的 step | 重新赋 `new WeakMap()`（`const` → `let`） |
-| `inputStateBySession` | 注入输入闸的每会话基线（版本号 + id 集合） | 重新赋 `new WeakMap()` |
+| `inputStateBySession` | 注入输入闸的每会话基线（版本号 + 有界 id 集合） | 重新赋 `new WeakMap()` |
 | `lastInput` | `__historyState()` 的闸门与 surface 读数 | `inputSeq`/`injectedSeq` = `-1`，`inputVersion`/`injectedVersion` = `0`，`claims`/`claimInputs` = `0` |
 | `lastRetire` | 最近一次退休诊断 | `{ at: 0, count: 0, seqs: [] }` |
 | `lastAdmittedSeq` | 最近一次准入的事件 seq | `null` |
+
+`inputStateBySession` 的 `inputIds` 是**有界**的（0.7.2）：`INPUT_ID_CAP = 1024`，`recordInput`
+在新增前若已满就先删 Set 插入序里最早的 id（FIFO 窗口）。claim（`payload.messages`）与落盘
+（`user/message`）发生在同一个 step 内，1024 条足够对账，长会话的 Set 不会无限增长；
+`__historyState().inputIds` 是这个集合的当前大小（只读诊断，`__stateSizes()` 不变）。另外，
+`session/event` 上**没有 `id`** 的落盘白名单消息没有去重键，只更新 `lastInputSeq` 诊断、
+**不推进** `inputVersion`（0.7.2）——推进它等于把 claim 与落盘的同一条消息记成两次。
 
 `__historyState()` / `__stateSizes()` 是诊断出口（`__resetState()` 放在两者之间）。
 `preStepRegistered` / `routeReady` 是 `apply()` 内的局部变量，不属于模块级状态。
@@ -704,8 +730,8 @@ node test/probe-review-fixes.mjs
 
 `test/run-all.mjs` 按文件名排序，用 `spawnSync(process.execPath, [file])` 逐个执行
 `test/*.mjs`（不含 `support/`），汇总 PASS / FAIL / SKIP；任何一个非 0 退出即整体退出 1，
-新增探针放进 `test/` 就会被自动收录。下面各段括号里的条数是 0.7.0 基线，0.7.1 补充
-输入闸 / 评审修复用例后以 `npm test` 的实际输出为准。
+新增探针放进 `test/` 就会被自动收录。下面各段括号里的条数是 0.7.0 基线，0.7.1 起补充
+输入闸 / 评审修复用例，0.7.2 的补修用例同样以 `npm test` 的实际输出为准。
 
 > `probe-client*` 三项需要 React：`npm i --prefix ../.tools/react-harness react@19 react-dom@19 @deepseek-ai/dsh-client-ui-slots@0.2.2-rc.3`。该包 npm 的 `latest` 是 `0.0.1-rc.1`，没有 `SlotCore.entriesOfSlot`，必须锁 `0.2.2-rc.3`。
 > 没有 React 时三项打印 `SKIP <探针名>: react/react-dom unavailable (…reason…)` 并以 exit 0 结束，不会伪报通过。

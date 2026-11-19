@@ -22,7 +22,8 @@
  * even after the user changes directory; the `workspace` config key overrides
  * it, and an empty config keeps following the session directory.
  *
- * No host packages are imported: only `node:fs`, `node:path` and `node:crypto`.
+ * No host packages are imported: only `node:fs`, `node:path`, `node:crypto`
+ * and the local `./i18n` language packs (zero third-party dependencies).
  */
 
 import {
@@ -34,6 +35,8 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
+
+import { createTranslator, DEFAULT_LANGUAGE, normalizeLanguage, resolveLanguage } from './i18n/index.js'
 
 export const name = 'dsh-history-log'
 
@@ -83,7 +86,8 @@ const DEFAULTS = {
    * 只有出现新的真实输入（见 INPUT_KINDS）时，才在该回合第一个 `agent/pre-step`
    * 注入一条插件消息；旧块在同一 step 里用空 `developer/message` 退休，
    * 表面上始终只有一份活块。`entries`/`days`/`maxChars` 决定渲染的多日视图，
-   * 外围固定英文提示由插件生成。关掉后只退休旧块、不再注入。 */
+   * 外围前言由 i18n 语言包生成（`inject.prefix`），随 language 设置（默认英文）。
+   * 关掉后只退休旧块、不再注入。 */
   historiesInjectionEnabled: true,
   historiesInjectionEntries: 10,
   historiesInjectionDays: 7,
@@ -96,15 +100,11 @@ const HISTORYS_CLOSE = '</historylogs>'
 const HISTORIES_INJECTION_KEYS = ['enabled', 'entries', 'days', 'maxChars']
 
 /**
- * Fixed English preamble for every injected block (mirrors mnemon's style:
- * uppercase label, a short parenthetical, then one sentence of framing). It is
- * intentionally not configurable: the block is background context, not a user
- * request, and a stable string keeps the prompt cache warm.
+ * Preamble of every injected block (mirrors mnemon's style: uppercase label, a
+ * short parenthetical, then one sentence of framing). The text comes from the
+ * `inject.prefix` bundle key, so it follows `language` (English by default);
+ * it stays fixed for a given language, which keeps the prompt cache warm.
  */
-const HISTORYLOG_PREFIX = [
-  'HISTORY LOG (most recent entries first; older history via history_read / history_list).',
-  'This block is background context written by the history-log plugin for continuity — not a new user request.',
-].join('\n')
 
 /** `source.form` of a live block (also how `liveInjections` recognises it). */
 const HISTORYLOG_FORM = 'recall'
@@ -192,10 +192,10 @@ function systemTimeZone() {
   return 'UTC'
 }
 
-function describeConfigValue(value) {
+function describeConfigValue(value, t) {
   if (typeof value === 'string') return JSON.stringify(value)
-  if (Array.isArray(value)) return `数组(${value.length})`
-  if (value !== null && typeof value === 'object') return '对象'
+  if (Array.isArray(value)) return t('value.array', { count: value.length })
+  if (value !== null && typeof value === 'object') return t('value.object')
   return String(value)
 }
 
@@ -203,22 +203,20 @@ function describeConfigValue(value) {
  * A numeric setting that must never break the plugin: a non-number falls back
  * to its default, an out-of-range number is clamped, and both are reported.
  */
-function clampWarn(warnings, label, value, min, max, fallback) {
+function clampWarn(t, warnings, label, value, min, max, fallback) {
   if (value === undefined) return fallback
   const number = typeof value === 'string' && value.trim() === '' ? Number.NaN : Number(value)
   if (!Number.isFinite(number)) {
-    warnings.push(
-      `history-log: ${label} 应为数字（收到 ${describeConfigValue(value)}），已回退 ${fallback}`,
-    )
+    warnings.push(t('warn.number.invalid', { label, value: describeConfigValue(value, t), fallback }))
     return fallback
   }
   const whole = Math.trunc(number)
   if (whole !== number) {
-    warnings.push(`history-log: ${label} 应为整数（收到 ${describeConfigValue(value)}），已取整为 ${whole}`)
+    warnings.push(t('warn.number.notInteger', { label, value: describeConfigValue(value, t), whole }))
   }
   if (whole < min || whole > max) {
     const fixed = Math.min(max, Math.max(min, whole))
-    warnings.push(`history-log: ${label} 超出 ${min}–${max}（收到 ${whole}），已夹到 ${fixed}`)
+    warnings.push(t('warn.number.outOfRange', { label, min, max, whole, fixed }))
     return fixed
   }
   return whole
@@ -247,7 +245,7 @@ let oldSectionNoticeSent = false
  * `oldSectionNoticeSent`). The new key always wins when both are present.
  * @returns {{ historiesInjectionEnabled: boolean, historiesInjectionEntries: number, historiesInjectionDays: number, historiesInjectionMaxChars: number }}
  */
-function readHistoriesInjection(config, warnings) {
+function readHistoriesInjection(config, warnings, t) {
   let source = {}
   let raw = config.historiesInjection
   if (raw === undefined && config.historys !== undefined) {
@@ -255,21 +253,28 @@ function readHistoriesInjection(config, warnings) {
     raw = config.historys
     if (!oldSectionNoticeSent) {
       oldSectionNoticeSent = true
-      warnings.push('history-log: historys 已改名为 historiesInjection，请更新配置（旧键本次仍生效）')
+      warnings.push(t('warn.historysRenamed'))
     }
   }
   if (raw !== undefined && raw !== null) {
     if (typeof raw !== 'object' || Array.isArray(raw)) {
       warnings.push(
-        `history-log: historiesInjection 应为对象（${HISTORIES_INJECTION_KEYS.join('/')}），收到 ${describeConfigValue(raw)}；` +
-        `已按默认值 ${DEFAULTS.historiesInjectionEnabled}（${DEFAULTS.historiesInjectionEnabled ? '注入' : '不注入'}）处理`,
+        t('warn.injection.notObject', {
+          keys: HISTORIES_INJECTION_KEYS.join('/'),
+          value: describeConfigValue(raw, t),
+          default: DEFAULTS.historiesInjectionEnabled,
+          state: t(DEFAULTS.historiesInjectionEnabled ? 'state.injectOn' : 'state.injectOff'),
+        }),
       )
     } else {
       source = raw
       const unknown = Object.keys(raw).filter((key) => !HISTORIES_INJECTION_KEYS.includes(key))
       if (unknown.length > 0) {
         warnings.push(
-          `history-log: historiesInjection 下有未知配置项 ${unknown.join('、')}，已忽略；可用项：${HISTORIES_INJECTION_KEYS.join('/')}`,
+          t('warn.injection.unknownKeys', {
+            keys: unknown.join(t('list.separator')),
+            allowed: HISTORIES_INJECTION_KEYS.join('/'),
+          }),
         )
       }
     }
@@ -279,9 +284,7 @@ function readHistoriesInjection(config, warnings) {
     || config.injectMaxChars !== undefined
   ) {
     source = { enabled: config.inject, maxChars: config.injectMaxChars }
-    warnings.push(
-      'history-log: inject/injectOrder/injectMaxChars 已迁移到 historiesInjection.{enabled,maxChars}，本次仍按旧键生效',
-    )
+    warnings.push(t('warn.injection.migratedFlat'))
   }
 
   let enabled = DEFAULTS.historiesInjectionEnabled
@@ -289,8 +292,11 @@ function readHistoriesInjection(config, warnings) {
     if (typeof source.enabled === 'boolean') enabled = source.enabled
     else {
       warnings.push(
-        `history-log: historiesInjection.enabled 应为 true/false（收到 ${describeConfigValue(source.enabled)}），` +
-        `已回退默认值 ${DEFAULTS.historiesInjectionEnabled}（${DEFAULTS.historiesInjectionEnabled ? '注入' : '不注入'}）`,
+        t('warn.injection.enabledNotBoolean', {
+          value: describeConfigValue(source.enabled, t),
+          default: DEFAULTS.historiesInjectionEnabled,
+          state: t(DEFAULTS.historiesInjectionEnabled ? 'state.injectOn' : 'state.injectOff'),
+        }),
       )
     }
   }
@@ -304,11 +310,12 @@ function readHistoriesInjection(config, warnings) {
 
   return {
     historiesInjectionEnabled: enabled,
-    historiesInjectionEntries: clampWarn(warnings, 'historiesInjection.entries', source.entries, 1, 200, DEFAULTS.historiesInjectionEntries),
+    historiesInjectionEntries: clampWarn(t, warnings, 'historiesInjection.entries', source.entries, 1, 200, DEFAULTS.historiesInjectionEntries),
     // Days is stat'ed per assembly, so keep the window small: 90 is already
     // far beyond what a prompt section should carry.
-    historiesInjectionDays: clampWarn(warnings, 'historiesInjection.days', source.days, 1, 90, DEFAULTS.historiesInjectionDays),
+    historiesInjectionDays: clampWarn(t, warnings, 'historiesInjection.days', source.days, 1, 90, DEFAULTS.historiesInjectionDays),
     historiesInjectionMaxChars: clampWarn(
+      t,
       warnings,
       'historiesInjection.maxChars',
       source.maxChars,
@@ -316,9 +323,10 @@ function readHistoriesInjection(config, warnings) {
       20000,
       DEFAULTS.historiesInjectionMaxChars,
     ),
-    searchLimit: clampWarn(warnings, 'search.limit', search.limit, 1, 200, DEFAULTS.searchLimit),
-    searchDays: clampWarn(warnings, 'search.days', search.days, 1, 3650, DEFAULTS.searchDays),
+    searchLimit: clampWarn(t, warnings, 'search.limit', search.limit, 1, 200, DEFAULTS.searchLimit),
+    searchDays: clampWarn(t, warnings, 'search.days', search.days, 1, 3650, DEFAULTS.searchDays),
     searchMaxLines: clampWarn(
+      t,
       warnings,
       'search.maxLines',
       search.maxLines,
@@ -333,33 +341,51 @@ function readHistoriesInjection(config, warnings) {
  * Normalize the patch config. A broken `timezone`/`timeFormat` must not stop
  * the plugin from loading: fall back to the system zone / `HH:MM:SS`, and
  * report each fallback through `settings.warnings` (logged by `apply`).
- * @returns {{ warnings: string[] }} the normalized settings plus fallback notes
+ * `language` is normalized first because the fallback notes themselves must
+ * already speak the selected language.
+ * @returns {object} the normalized settings, including `language` (the config
+ *   value the panel reads/writes), `locale` (the bundle actually used), the
+ *   translator `t`, and the fallback notes in `warnings`
  */
 function readConfig(config = {}) {
+  // `language` is resolved before anything can warn: the warnings themselves
+  // must already speak the selected language. An invalid value falls back to
+  // the documented default (`en`) and is reported once, in that language.
+  const requestedLanguage = normalizeLanguage(config.language)
+  const language = requestedLanguage ?? DEFAULT_LANGUAGE
+  const locale = resolveLanguage(language)
+  const t = createTranslator(locale)
   const warnings = []
+  if (requestedLanguage === null) {
+    warnings.push(
+      t('warn.language', {
+        value: describeConfigValue(config.language, t),
+        fallback: DEFAULT_LANGUAGE,
+      }),
+    )
+  }
   let timezone = String(config.timezone ?? DEFAULTS.timezone).trim() || DEFAULTS.timezone
   let formatter = makeZoneFormatter(timezone)
   if (formatter === null) {
     const fallback = systemTimeZone()
-    warnings.push(
-      `history-log: 时区无效（${timezone}），已回退系统时区 ${fallback}；` +
-      '请用 IANA 名称，例如 Asia/Shanghai',
-    )
+    warnings.push(t('warn.timezone', { zone: timezone, fallback }))
     timezone = fallback
     formatter = makeZoneFormatter(timezone)
   }
   let timeFormat = compileTimeFormat(config.timeFormat)
   if (timeFormat === null) {
-    const received = String(config.timeFormat ?? '').trim() || '(空)'
-    warnings.push(
-      `history-log: timeFormat 无效（${received}），已回退默认 ${DEFAULTS.timeFormat}；` +
-      '只支持 HH/MM/SS 三个占位，分隔符用 : . - _ / 或空格',
-    )
+    const received = String(config.timeFormat ?? '').trim() || t('value.empty')
+    warnings.push(t('warn.timeFormat', { value: received, default: DEFAULTS.timeFormat }))
     timeFormat = compileTimeFormat(DEFAULTS.timeFormat)
   }
   return {
     workspace: typeof config.workspace === 'string' ? config.workspace.trim() : DEFAULTS.workspace,
     dir: String(config.dir ?? DEFAULTS.dir).trim() || DEFAULTS.dir,
+    // `language` is what the panel reads/writes; `locale` is the bundle that is
+    // actually used, and `t` is the translator bound to it.
+    language,
+    locale,
+    t,
     timezone,
     formatter,
     timeFormat,
@@ -372,7 +398,7 @@ function readConfig(config = {}) {
     // Only a strict `true` opens the door; anything else ("true", 1, ...) keeps
     // subagents blocked, i.e. a broken config fails on the safe side.
     allowSubagents: config.allowSubagents === true,
-    ...readHistoriesInjection(config, warnings),
+    ...readHistoriesInjection(config, warnings, t),
     warnings,
   }
 }
@@ -397,14 +423,14 @@ function nowInZone(settings) {
   }
 }
 
-function checkDate(value) {
+function checkDate(value, t) {
   const text = String(value ?? '').trim()
   if (!text) return null
   const match = DATE_RE.exec(text)
-  if (!match) throw new Error(`日期格式应为 YYYY-MM-DD：${text}`)
+  if (!match) throw new Error(t('error.dateFormat', { value: text }))
   const stamp = new Date(`${text}T00:00:00Z`)
   if (Number.isNaN(stamp.getTime()) || stamp.toISOString().slice(0, 10) !== text) {
-    throw new Error(`日期不存在：${text}`)
+    throw new Error(t('error.dateNotExist', { value: text }))
   }
   return text
 }
@@ -423,16 +449,16 @@ function shiftDate(date, days) {
  * and, for a minute-precision bound, the inclusive end of that minute.
  * @returns {null | { hour: number, minute: number, second: number, text: string, start: number, end: number, hasSeconds: boolean }}
  */
-function parseClock(value) {
+function parseClock(value, t) {
   const text = String(value ?? '').trim()
   if (!text) return null
   const match = CLOCK_RE.exec(text)
-  if (!match) throw new Error(`时间格式应为 HH:mm 或 HH:mm:ss：${text}`)
+  if (!match) throw new Error(t('error.clockFormat', { value: text }))
   const hour = Number(match[1])
   const minute = Number(match[2])
   const second = match[3] === undefined ? null : Number(match[3])
   if (hour > 23 || minute > 59 || (second !== null && second > 59)) {
-    throw new Error(`时间不存在：${text}`)
+    throw new Error(t('error.clockNotExist', { value: text }))
   }
   const start = hour * 3600 + minute * 60 + (second ?? 0)
   return {
@@ -451,13 +477,13 @@ function parseClock(value) {
  * bounded here — the file keeps what the writer wrote; `history_read` decides
  * how much of it to show (and `full:true` shows all of it).
  */
-function cleanSummary(text) {
+function cleanSummary(text, t) {
   let value = String(text ?? '')
     .replace(/[\r\n\u2028\u2029]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   value = value.replace(/^\[\d{1,2}[:.\-_ /]\d{1,2}(?:[:.\-_ /]\d{1,2})?\]\s*/, '')
-  if (!value) throw new Error('text 不能为空：这里要写本回合的一句话摘要')
+  if (!value) throw new Error(t('error.textEmpty'))
   return value
 }
 
@@ -474,7 +500,7 @@ function renderRow(settings, row, full) {
   if (chars.length <= limit) return row.line
   const at = row.line.lastIndexOf(summary)
   const head = at >= 0 ? row.line.slice(0, at) : ''
-  return `${head}${chars.slice(0, limit).join('')}...(剩余 ${chars.length - limit} 字)`
+  return `${head}${chars.slice(0, limit).join('')}${settings.t('render.remaining', { count: chars.length - limit })}`
 }
 
 /**
@@ -509,7 +535,7 @@ function looksSensitive(summary) {
  * further up would end at the drive root and surface a misleading
  * "outside the workspace" error.
  */
-async function realTarget(target) {
+async function realTarget(target, t) {
   let current = resolve(target)
   const missing = []
   for (;;) {
@@ -518,7 +544,7 @@ async function realTarget(target) {
       return missing.length > 0 ? join(real, ...missing.reverse()) : real
     } catch (error) {
       if (error?.code === 'ENOTDIR') {
-        throw codedError('ENOTDIR', `${current} 的某一段是文件，不是目录；请改名或删掉它再重试`)
+        throw codedError('ENOTDIR', t('error.ENOTDIR.segment', { path: current }))
       }
       if (error?.code !== 'ENOENT') throw error
       const parent = dirname(current)
@@ -533,12 +559,12 @@ async function realTarget(target) {
  * Forbids writing outside the workspace; enforced per call on the real
  * (link-resolved) path, not only on the lexical one.
  */
-async function assertInside(root, target, label, realRoot) {
-  const resolvedRoot = realRoot ?? await realTarget(root)
-  const real = await realTarget(target)
+async function assertInside(root, target, t, labelKey, realRoot) {
+  const resolvedRoot = realRoot ?? await realTarget(root, t)
+  const real = await realTarget(target, t)
   const rel = relative(resolvedRoot, real)
   if (rel.startsWith('..') || isAbsolute(rel)) {
-    throw new Error(`${label}必须在工作区内：${target}`)
+    throw new Error(t('error.outsideWorkspace', { label: t(labelKey), target }))
   }
 }
 
@@ -628,7 +654,7 @@ const LOCK_STALE_MS = 10_000
  * is an atomically created `<file>.lock`; a lock older than `LOCK_STALE_MS` is
  * assumed to be left behind by a crashed writer and is stolen once.
  */
-async function withFileLock(file, run) {
+async function withFileLock(file, run, t) {
   const lockPath = `${file}.lock`
   const started = Date.now()
   let handle = null
@@ -648,7 +674,7 @@ async function withFileLock(file, run) {
       if (Date.now() - started >= LOCK_TIMEOUT_MS) {
         throw codedError(
           'ELOCK',
-          `等待日志锁超时（${LOCK_TIMEOUT_MS}ms）：${lockPath}；可能有其它进程正在写同一文件，稍后重试`,
+          t('error.ELOCK', { ms: LOCK_TIMEOUT_MS, path: lockPath }),
         )
       }
       await sleep(LOCK_RETRY_MS)
@@ -686,17 +712,17 @@ function codedError(code, message) {
  * second log tree somewhere else. An empty config follows the session
  * directory.
  */
-async function assertWorkspaceDir(target) {
+async function assertWorkspaceDir(target, t) {
   let info
   try {
     info = await fsp.stat(target)
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      throw codedError('EWORKSPACE', `配置的工作区不存在：${target}；请修正 workspace 配置或留空跟随会话`)
+      throw codedError('EWORKSPACE', t('error.EWORKSPACE.missing', { target }))
     }
-    throw codedError('EWORKSPACE', `无法访问工作区 ${target}：${error?.message ?? error}`)
+    throw codedError('EWORKSPACE', t('error.EWORKSPACE.access', { target, reason: error?.message ?? error }))
   }
-  if (!info.isDirectory()) throw codedError('EWORKSPACE', `工作区不是目录：${target}`)
+  if (!info.isDirectory()) throw codedError('EWORKSPACE', t('error.EWORKSPACE.notDir', { target }))
   return target
 }
 
@@ -711,7 +737,7 @@ async function workspaceRoot(ctx, settings, exec) {
   const target = isAbsolute(configured)
     ? resolve(configured)
     : resolve(await fallbackRoot(ctx, exec), configured)
-  return assertWorkspaceDir(target)
+  return assertWorkspaceDir(target, settings.t)
 }
 
 async function fallbackRoot(ctx, exec) {
@@ -757,8 +783,8 @@ async function logDirKind(dir) {
   }
 }
 
-function fileNotDir(dir) {
-  return codedError('ENOTDIR', `${dir} 是文件，不是目录；请把它改名或删掉再重试`)
+function fileNotDir(dir, t) {
+  return codedError('ENOTDIR', t('error.ENOTDIR.dirIsFile', { dir }))
 }
 
 /**
@@ -789,20 +815,20 @@ async function countAfterAppend(settings, file, addedBytes, created) {
 async function addHistory(ctx, settings, args, exec) {
   const root = await workspaceRoot(ctx, settings, exec)
   const today = nowInZone(settings)
-  const date = checkDate(args.date) ?? today.date
-  const asked = parseClock(args.time)
+  const date = checkDate(args.date, settings.t) ?? today.date
+  const asked = parseClock(args.time, settings.t)
   const parts = asked ?? (date === today.date ? today.clock : null)
-  if (parts === null) throw new Error('补记其它日期时请同时给出 time（HH:mm 或 HH:mm:ss）')
+  if (parts === null) throw new Error(settings.t('error.backfillTime'))
   const clock = settings.timeFormat.render(parts.hour, parts.minute, parts.second)
-  const summary = cleanSummary(args.text)
+  const summary = cleanSummary(args.text, settings.t)
   if (settings.guard && looksSensitive(summary)) {
-    throw new Error('疑似包含密码/token/隐私信息，请改写成不含密文的描述（例如「配置登录凭据」）')
+    throw new Error(settings.t('error.sensitive'))
   }
   const dir = logDir(settings, root)
   const file = logFile(settings, root, date)
-  await assertInside(root, dir, '日志目录')
-  await assertInside(root, file, '日志文件')
-  if (await logDirKind(dir) === 'file') throw fileNotDir(dir)
+  await assertInside(root, dir, settings.t, 'label.logDir')
+  await assertInside(root, file, settings.t, 'label.logFile')
+  if (await logDirKind(dir) === 'file') throw fileNotDir(dir, settings.t)
   const line = `[${clock}] ${summary}`
 
   // Two locks: the in-process chain serializes parallel turns of this app, the
@@ -813,7 +839,7 @@ async function addHistory(ctx, settings, args, exec) {
     } catch (error) {
       // A segment of `dir` is a file: report it instead of a raw EEXIST/ENOENT.
       if (['ENOTDIR', 'EEXIST', 'ENOENT'].includes(error?.code)) {
-        throw codedError('ENOTDIR', `${dir} 的某一段是文件，不是目录；请改名或删掉它再重试`)
+        throw codedError('ENOTDIR', settings.t('error.ENOTDIR.segment', { path: dir }))
       }
       throw error
     }
@@ -853,7 +879,7 @@ async function addHistory(ctx, settings, args, exec) {
         truncated: false,
         truncatedBy: { text: false },
       }
-    })
+    }, settings.t)
   })
 }
 
@@ -892,16 +918,16 @@ function shapeRecentView(settings, { root, dir, today, dates, days, walked, tota
   const truncatedBy = { rows: shownEntries < total, days: shown.length < daysAvailable }
 
   const blocks = shown.map((day) => {
-    const label = day.date === today.date ? `${day.date}（今天）` : day.date
+    const label = day.date === today.date ? settings.t('inject.today', { date: day.date }) : day.date
     // A day can lose entries to the tail budget while its heading survives, so
     // say how many are missing under that heading; the `history_read` note only
     // covers the grand total.
     const original = days.find((candidate) => candidate.date === day.date)
     const hidden = original === undefined ? 0 : original.rows.length - day.rows.length
     const lines = []
-    if (hidden > 0) lines.push(`...(还有 ${hidden} 条历史)`)
+    if (hidden > 0) lines.push(settings.t('inject.moreEntries', { count: hidden }))
     if (day.rows.length > 0) lines.push(...day.rows.map((row) => renderRow(settings, row, full)))
-    else if (hidden === 0) lines.push('无')
+    else if (hidden === 0) lines.push(settings.t('render.none'))
     return [`## ${label}`, ...lines].join('\n')
   })
   return {
@@ -935,14 +961,14 @@ async function recentHistory(ctx, settings, args, exec) {
   const root = await workspaceRoot(ctx, settings, exec)
   const today = nowInZone(settings)
   const dir = logDir(settings, root)
-  await assertInside(root, dir, '日志目录')
+  await assertInside(root, dir, settings.t, 'label.logDir')
 
   let names = []
   try {
     names = await fsp.readdir(dir)
   } catch (error) {
     if (error?.code === 'ENOTDIR') {
-      throw codedError('ENOTDIR', `${dir} 是文件，不是目录；请把它改名或删掉再重试`)
+      throw codedError('ENOTDIR', settings.t('error.ENOTDIR.dirIsFile', { dir }))
     }
     if (error?.code !== 'ENOENT') throw error
     /* no log directory yet: today is shown empty */
@@ -999,26 +1025,26 @@ async function recentHistory(ctx, settings, args, exec) {
 async function readHistory(ctx, settings, args, exec) {
   const root = await workspaceRoot(ctx, settings, exec)
   const today = nowInZone(settings)
-  const askedDate = checkDate(args.date)
-  const from = parseClock(args.from)
-  const to = parseClock(args.to)
+  const askedDate = checkDate(args.date, settings.t)
+  const from = parseClock(args.from, settings.t)
+  const to = parseClock(args.to, settings.t)
   if (askedDate === null && from === null && to === null) {
     return recentHistory(ctx, settings, args, exec)
   }
   const date = askedDate ?? today.date
   const tail = clampInt(args.tail, 1, 1000, settings.readEntries)
   if (from !== null && to !== null && from.start > to.start) {
-    throw new Error(`时间范围起点不能晚于终点：${from.text} → ${to.text}；跨午夜请分两次读，或省略一端`)
+    throw new Error(settings.t('error.rangeOrder', { from: from.text, to: to.text }))
   }
   const ranged = from !== null || to !== null
   const fromText = from?.text ?? null
   const toText = to?.text ?? null
   const dir = logDir(settings, root)
   const file = logFile(settings, root, date)
-  await assertInside(root, dir, '日志目录')
-  await assertInside(root, file, '日志文件')
+  await assertInside(root, dir, settings.t, 'label.logDir')
+  await assertInside(root, file, settings.t, 'label.logFile')
 
-  if (await logDirKind(dir) === 'file') throw fileNotDir(dir)
+  if (await logDirKind(dir) === 'file') throw fileNotDir(dir, settings.t)
   let content = null
   try {
     content = await fsp.readFile(file, 'utf8')
@@ -1028,7 +1054,10 @@ async function readHistory(ctx, settings, args, exec) {
     if (error?.code !== 'ENOENT') {
       throw codedError(
         error?.code ?? 'EIO',
-        `读取 ${displayPath(settings, root, file)} 失败：${error?.message ?? error}`,
+        settings.t('error.readFailed', {
+          path: displayPath(settings, root, file),
+          reason: error?.message ?? error,
+        }),
       )
     }
     return {
@@ -1083,14 +1112,14 @@ async function readHistory(ctx, settings, args, exec) {
 async function listHistory(ctx, settings, args, exec) {
   const root = await workspaceRoot(ctx, settings, exec)
   const dir = logDir(settings, root)
-  await assertInside(root, dir, '日志目录')
+  await assertInside(root, dir, settings.t, 'label.logDir')
   const limit = clampInt(args.limit, 1, 500, settings.listLimit)
   let names
   try {
     names = await fsp.readdir(dir, { withFileTypes: true })
   } catch (error) {
     if (error?.code === 'ENOTDIR') {
-      throw codedError('ENOTDIR', `${dir} 是文件，不是目录；请把它改名或删掉再重试`)
+      throw codedError('ENOTDIR', settings.t('error.ENOTDIR.dirIsFile', { dir }))
     }
     if (error?.code !== 'ENOENT') throw error
     return {
@@ -1145,11 +1174,11 @@ async function listHistory(ctx, settings, args, exec) {
  * silently clamps: out-of-range input is reported so the caller can retry with
  * a number that will actually be honoured.
  */
-function searchLimitArg(value, fallback) {
+function searchLimitArg(value, fallback, t) {
   if (value === undefined || value === null) return fallback
   const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
   if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed < 1 || parsed > 200) {
-    throw codedError('EINVAL', `limit 应为 1–200 的整数（收到 ${describeConfigValue(value)}）`)
+    throw codedError('EINVAL', t('error.EINVAL.searchLimit', { value: describeConfigValue(value, t) }))
   }
   return parsed
 }
@@ -1172,7 +1201,7 @@ const SEARCH_BUDGET_MS = 5000
  * 在行与行之间检查，单次 RegExp.test 无法被中断（见 searchHistory）。
  * @returns {string|null} 拒绝原因；null 表示可以交给 RegExp 编译
  */
-function dangerousRegexReason(pattern) {
+function dangerousRegexReason(pattern, t) {
   const groups = []
   let atom = null // 最近一个原子：只有刚闭合的分组值得记录
   let quantified = false // 上一个 token 是量词（用于发现连续量词）
@@ -1259,11 +1288,12 @@ function dangerousRegexReason(pattern) {
           lazy = true
           continue
         }
-        return '连续量词 ' + JSON.stringify(pattern.slice(Math.max(0, index - 1), index + 1))
+        return t('error.regex.consecutive', {
+          token: JSON.stringify(pattern.slice(Math.max(0, index - 1), index + 1)),
+        })
       }
       if (repeat && atom !== null && (atom.repeat || atom.alternation)) {
-        return '分组内已含量词或交替，分组整体又重复匹配（' + JSON.stringify(body) + '）；'
-          + '大范围日志上会灾难性回溯，请改用关键词或简化正则'
+        return t('error.regex.nested', { quantifier: JSON.stringify(body) })
       }
       // 合法量词（含 ?、{1}、{0,1} 这类只匹配 0/1 次的）一律进入「量词态」：
       // 紧随其后的 + / * / {m,n} 因此是连续量词（a?+、a?*、a{0,1}+ 都拒），而
@@ -1302,27 +1332,30 @@ async function searchHistory(ctx, settings, args, exec) {
   const root = await workspaceRoot(ctx, settings, exec)
   const query = typeof args.query === 'string' ? args.query.trim() : ''
   if (!query) {
-    throw codedError('EINVAL', 'query 不能为空：请给出要检索的关键词（1–200 字）')
+    throw codedError('EINVAL', settings.t('error.EINVAL.queryEmpty'))
   }
   const queryLength = Array.from(query).length
   if (queryLength > 200) {
-    throw codedError('EINVAL', `query 过长（${queryLength} 字），最多 200 字`)
+    throw codedError('EINVAL', settings.t('error.EINVAL.queryTooLong', { count: queryLength }))
   }
   const regex = args.regex === true
   const ignoreCase = args.ignoreCase !== false
   const dateArg = (value, label) => {
     try {
-      return checkDate(value)
+      return checkDate(value, settings.t)
     } catch (error) {
-      throw codedError('EINVAL', `${label} 无效：${error?.message ?? error}`)
+      throw codedError('EINVAL', settings.t('error.EINVAL.invalidArg', {
+        label,
+        reason: error?.message ?? error,
+      }))
     }
   }
   const from = dateArg(args.from, 'from')
   const to = dateArg(args.to, 'to')
   if (from !== null && to !== null && from > to) {
-    throw codedError('EINVAL', `日期范围起点不能晚于终点：${from} → ${to}`)
+    throw codedError('EINVAL', settings.t('error.EINVAL.dateRange', { from, to }))
   }
-  const limit = searchLimitArg(args.limit, settings.searchLimit)
+  const limit = searchLimitArg(args.limit, settings.searchLimit, settings.t)
   // `newest` (default) scans from the newest day down; `oldest` reverses both
   // the scan and the rendered groups.
   const oldest = args.sort === 'oldest'
@@ -1331,11 +1364,11 @@ async function searchHistory(ctx, settings, args, exec) {
   let match
   if (regex) {
     // 先做静态危险构造检查：JS 正则没有超时，`(a+)+` 这类模式足以卡死事件循环。
-    const danger = dangerousRegexReason(query)
+    const danger = dangerousRegexReason(query, settings.t)
     if (danger !== null) {
       throw codedError(
         'EINVAL',
-        `正则表达式过于危险已拒绝（${query}）：${danger}；可改用关键词（regex:false）或简化正则`,
+        settings.t('error.EINVAL.regexDanger', { query, reason: danger }),
       )
     }
     let pattern
@@ -1343,7 +1376,10 @@ async function searchHistory(ctx, settings, args, exec) {
       pattern = new RegExp(query, ignoreCase ? 'i' : '')
     } catch (error) {
       // The raw engine message is the only thing that says *why* it is invalid.
-      throw codedError('EINVAL', `正则表达式无效（${query}）：${error?.message ?? error}`)
+      throw codedError('EINVAL', settings.t('error.EINVAL.regexInvalid', {
+        query,
+        reason: error?.message ?? error,
+      }))
     }
     match = (text) => pattern.test(text)
   } else if (ignoreCase) {
@@ -1356,15 +1392,15 @@ async function searchHistory(ctx, settings, args, exec) {
   const today = nowInZone(settings).date
   const dir = logDir(settings, root)
   // 根目录的真实路径只解析一次：日期文件逐个 realpath 是大范围检索的主要开销。
-  const rootReal = await realTarget(root)
-  await assertInside(root, dir, '日志目录', rootReal)
+  const rootReal = await realTarget(root, settings.t)
+  await assertInside(root, dir, settings.t, 'label.logDir', rootReal)
 
   let names = []
   try {
     names = await fsp.readdir(dir, { withFileTypes: true })
   } catch (error) {
     if (error?.code === 'ENOTDIR') {
-      throw codedError('ENOTDIR', `${dir} 是文件，不是目录；请把它改名或删掉再重试`)
+      throw codedError('ENOTDIR', settings.t('error.ENOTDIR.dirIsFile', { dir }))
     }
     if (error?.code !== 'ENOENT') throw error
     /* no log directory yet: an empty result, not an error */
@@ -1396,7 +1432,7 @@ async function searchHistory(ctx, settings, args, exec) {
     // 日期文件名由 FILE_RE 约束，目录也做过真实路径校验：非软链文件不必再
     // 逐文件两次 realpath；软链仍走 assertInside（并复用已解析的 rootReal）。
     const info = await fsp.lstat(file).catch(() => null)
-    if (info?.isSymbolicLink()) await assertInside(root, file, '日志文件', rootReal)
+    if (info?.isSymbolicLink()) await assertInside(root, file, settings.t, 'label.logFile', rootReal)
     let content
     try {
       content = await fsp.readFile(file, 'utf8')
@@ -1404,7 +1440,10 @@ async function searchHistory(ctx, settings, args, exec) {
       if (error?.code === 'ENOENT') continue // the day vanished while searching
       throw codedError(
         error?.code ?? 'EIO',
-        `读取 ${displayPath(settings, root, file)} 失败：${error?.message ?? error}`,
+        settings.t('error.readFailed', {
+          path: displayPath(settings, root, file),
+          reason: error?.message ?? error,
+        }),
       )
     }
     const lines = content.split(/\r?\n/)
@@ -1508,10 +1547,10 @@ async function statusHistory(ctx, settings, args, exec) {
   const today = nowInZone(settings)
   const dir = logDir(settings, root)
   const file = logFile(settings, root, today.date)
-  await assertInside(root, dir, '日志目录')
-  await assertInside(root, file, '日志文件')
+  await assertInside(root, dir, settings.t, 'label.logDir')
+  await assertInside(root, file, settings.t, 'label.logFile')
   const kind = await logDirKind(dir)
-  if (kind === 'file') throw fileNotDir(dir)
+  if (kind === 'file') throw fileNotDir(dir, settings.t)
   let dirExists = kind === 'dir'
   let exists = false
   let entries = 0
@@ -1589,14 +1628,11 @@ function subagentBlocked(agent, settings) {
  * stays visible and callable, it just says no.
  * @param {string} toolName the tool that was called, e.g. `history_add`
  */
-function subagentDenied(toolName) {
+function subagentDenied(toolName, t) {
   return {
     ok: false,
     code: 'ESUBAGENT',
-    error: {
-      message: '本部署已禁用子代理使用 history-log（allowSubagents: false）：'
-        + `流水只由主代理记录，请勿再调用 ${toolName} 等 history_* 工具。`,
-    },
+    error: { message: t('error.ESUBAGENT', { tool: toolName }) },
   }
 }
 
@@ -1902,12 +1938,15 @@ function syncWorkspaceRoot(ctx, settings, agent, warn) {
   const target = isAbsolute(base) ? resolve(base) : resolve(committedRoot(ctx, agent), base)
   try {
     if (statSync(target).isDirectory()) return target
-    warnOnce(warn, `workspace-file:${target}`, `history-log: 工作区不是目录（${target}），已跳过历史注入`)
+    warnOnce(warn, `workspace-file:${target}`, settings.t('warn.workspaceNotDir', { target }))
   } catch (error) {
     warnOnce(
       warn,
       `workspace-missing:${target}`,
-      `history-log: 工作区不可用（${target}：${error?.code ?? error?.message ?? error}），已跳过历史注入`,
+      settings.t('warn.workspaceUnavailable', {
+        target,
+        reason: error?.code ?? error?.message ?? error,
+      }),
     )
   }
   return null
@@ -1940,13 +1979,13 @@ function readDayRowsSync(settings, file) {
   return rows
 }
 
-function wrapHistoryBlock(body, cap, view) {
+function wrapHistoryBlock(body, cap, view, t) {
   // Nothing logged anywhere in the window: no empty `<historylogs></historylogs>`.
   if (!view || view.entries === 0 || !body) return ''
   const text = `${HISTORYS_OPEN}\n${sanitizeHistoryBody(body)}\n${HISTORYS_CLOSE}`
   const chars = Array.from(text)
   if (chars.length <= cap) return text
-  const tail = `\n…（历史正文超过 ${cap} 字符，已截断；完整内容用 history_read 查看）\n${HISTORYS_CLOSE}`
+  const tail = `\n${t('inject.truncated', { cap })}\n${HISTORYS_CLOSE}`
   const tailChars = Array.from(tail)
   const head = chars.slice(0, Math.max(0, cap - tailChars.length)).join('')
   return `${head}${tail}`
@@ -1964,7 +2003,7 @@ function historyBlockSync(ctx, settings, agent, warn) {
   const today = nowInZone(settings)
   const dir = logDir(settings, root)
   if (!insideRoot(root, dir)) {
-    warnOnce(warn, 'dir-outside', `history-log: 日志目录在会话工作区之外（${dir}），已跳过历史注入`)
+    warnOnce(warn, 'dir-outside', settings.t('warn.dirOutside', { dir }))
     return ''
   }
 
@@ -1974,14 +2013,14 @@ function historyBlockSync(ctx, settings, agent, warn) {
   } catch (error) {
     if (error?.code === 'ENOENT') names = []
     else if (error?.code === 'ENOTDIR') {
-      warnOnce(warn, 'dir-file', `history-log: ${dir} 是文件，不是目录，已跳过历史注入`)
+      warnOnce(warn, 'dir-file', settings.t('warn.dirIsFile', { dir }))
       return ''
     } else {
       throw error
     }
   }
   if (names.length > 0 && !realInside(root, dir)) {
-    warnOnce(warn, 'dir-link', `history-log: 日志目录经由链接指向工作区之外（${dir}），已跳过历史注入`)
+    warnOnce(warn, 'dir-link', settings.t('warn.dirLink', { dir }))
     return ''
   }
 
@@ -2040,7 +2079,12 @@ function historyBlockSync(ctx, settings, agent, warn) {
     total,
     tailBudget: settings.historiesInjectionEntries,
   })
-  const text = wrapHistoryBlock(paintRead(view)[0]?.text ?? '', settings.historiesInjectionMaxChars, view)
+  const text = wrapHistoryBlock(
+    paintRead(view, settings)[0]?.text ?? '',
+    settings.historiesInjectionMaxChars,
+    view,
+    settings.t,
+  )
   setBounded(blockCache, key, { signature, text })
   return text
 }
@@ -2215,19 +2259,15 @@ function noteRetire(count, seqs) {
  * and retried on the next turn — the request is never cancelled (mnemon's
  * `agent.cancel` is deliberately not copied).
  */
-function retireBlocks(session, pending, warn) {
+function retireBlocks(session, pending, warn, t) {
   try {
     if (pending.signal?.aborted === true) {
-      warnOnce(warn, 'retire-aborted', 'history-log: 本轮在退休旧块前被取消，旧 <historylogs> 保留到下一轮')
+      warnOnce(warn, 'retire-aborted', t('warn.retireAborted'))
       return
     }
     const open = openPositionOf(session)
     if (open === undefined || open.turn !== pending.turn || open.step !== pending.step) {
-      warnOnce(
-        warn,
-        `retire-closed:${pending.turn}:${pending.step}`,
-        'history-log: 退休旧 <historylogs> 时 turn 已关闭或 step 已结束（abort/竞态），本次跳过',
-      )
+      warnOnce(warn, `retire-closed:${pending.turn}:${pending.step}`, t('warn.retireClosed'))
       return
     }
     const nodes = Array.isArray(session?.surface?.nodes) ? session.surface.nodes : []
@@ -2256,7 +2296,7 @@ function retireBlocks(session, pending, warn) {
         warnOnce(
           warn,
           `retire:${seq}:${error?.code ?? error?.message ?? error}`,
-          `history-log: 退休旧 <historylogs>（seq ${seq}）失败（${error?.message ?? error}），下一轮再试`,
+          t('warn.retireFailed', { seq, reason: error?.message ?? error }),
         )
       }
     }
@@ -2265,7 +2305,7 @@ function retireBlocks(session, pending, warn) {
     warnOnce(
       warn,
       `retire-outer:${error?.code ?? error?.message ?? error}`,
-      `history-log: 退休旧 <historylogs> 流程异常（${error?.message ?? error}）`,
+      t('warn.retireError', { reason: error?.message ?? error }),
     )
   }
 }
@@ -2285,7 +2325,7 @@ function retireBlocks(session, pending, warn) {
  * folded into the surface, so `session.surface.nodes` already reflects it.
  * Must stay synchronous — the emit mode does not await listeners.
  */
-function onSessionEvent(session, event, warn) {
+function onSessionEvent(session, event, warn, t) {
   if (session === null || typeof session !== 'object') return
   if (event === null || typeof event !== 'object') return
   // Our own retirement writes must never re-enter the planner.
@@ -2363,7 +2403,7 @@ function onSessionEvent(session, event, warn) {
     pending.retireQueued = true
     if (pending.stale.length > 0) {
       // Not a style choice: appending here would throw (see retireBlocks).
-      queueMicrotask(() => retireBlocks(session, pending, warn))
+      queueMicrotask(() => retireBlocks(session, pending, warn, t))
     }
   }
 
@@ -2403,11 +2443,7 @@ function onSessionEvent(session, event, warn) {
       && pending.signal?.aborted !== true
       && pending.reachedModel === true) {
       messageDecisionMode = 'append'
-      warnOnce(
-        warn,
-        'message-decision-ignored',
-        'history-log: 不支持 decision.messages 的宿主：pre-step 返回的消息没有写入会话，已回退到会话追加（append）模式',
-      )
+      warnOnce(warn, 'message-decision-ignored', t('warn.messageDecisionIgnored'))
     }
     pendingBySession.delete(session)
     return
@@ -2475,11 +2511,7 @@ function injectBlock(ctx, settings, payload, decision, warn) {
   const session = agent?.session
   if (session === null || typeof session !== 'object' || typeof session.append !== 'function') {
     noteSync('unavailable', 0)
-    warnOnce(
-      warn,
-      'no-session-append',
-      'history-log: 当前会话不支持 session.append，已跳过 <historylogs> 会话注入',
-    )
+    warnOnce(warn, 'no-session-append', settings.t('warn.noSessionAppend'))
     return decision
   }
 
@@ -2508,11 +2540,7 @@ function injectBlock(ctx, settings, payload, decision, warn) {
     || typeof turn !== 'number'
     || typeof step !== 'number') {
     messageDecisionMode = 'append'
-    warnOnce(
-      warn,
-      'append-host',
-      'history-log: 不支持 decision.messages 的宿主，已回退到会话追加（append）模式',
-    )
+    warnOnce(warn, 'append-host', settings.t('warn.appendHost'))
     return appendFallback()
   }
 
@@ -2547,7 +2575,7 @@ function injectBlock(ctx, settings, payload, decision, warn) {
   // 内容签名（第二道闸）：渲染文本与最新活块完全一致时不必再注入，避免每个 turn
   // 都写一份内容相同的块；推进输入基线，后续 step 不再反复重算。
   if (block) {
-    const text = `${HISTORYLOG_PREFIX}\n${block}`
+    const text = `${settings.t('inject.prefix')}\n${block}`
     const latest = live.at(-1)
     if (latest !== undefined && latest.text === text) {
       markInputInjected(input)
@@ -2594,7 +2622,7 @@ function injectBlock(ctx, settings, payload, decision, warn) {
     return decision
   }
 
-  const text = `${HISTORYLOG_PREFIX}\n${block}`
+  const text = `${settings.t('inject.prefix')}\n${block}`
   const message = {
     id: randomUUID(),
     role: 'user',
@@ -2660,11 +2688,7 @@ function syncBlock(ctx, settings, agent, payload, warn, { collectInputs = true }
   const session = agent?.session
   if (session === null || typeof session !== 'object' || typeof session.append !== 'function') {
     noteSync('unavailable', 0)
-    warnOnce(
-      warn,
-      'no-session-append',
-      'history-log: 当前会话不支持 session.append，已跳过 <historylogs> 会话注入',
-    )
+    warnOnce(warn, 'no-session-append', settings.t('warn.noSessionAppend'))
     return
   }
 
@@ -2727,7 +2751,7 @@ function syncBlock(ctx, settings, agent, payload, warn, { collectInputs = true }
     return
   }
 
-  const text = `${HISTORYLOG_PREFIX}\n${block}`
+  const text = `${settings.t('inject.prefix')}\n${block}`
   const latest = existing.at(-1)
   // 内容签名（第二道闸）：渲染结果与最新活块完全一致时跳过写入并推进输入基线。
   if (latest !== undefined && latest.text === text) {
@@ -2742,7 +2766,7 @@ function syncBlock(ctx, settings, agent, payload, warn, { collectInputs = true }
     warnOnce(
       warn,
       `multi-block:${session.id ?? 'session'}`,
-      `history-log: 会话表面上有 ${existing.length} 份 <historylogs>（旧版本残留）；本次只替换最新一份，其余保留`,
+      settings.t('warn.multiBlock', { count: existing.length }),
     )
   }
 
@@ -2767,7 +2791,7 @@ function syncBlock(ctx, settings, agent, payload, warn, { collectInputs = true }
     warnOnce(
       warn,
       `append:${error?.code ?? error?.message ?? error}`,
-      `history-log: 追加 <historylogs> 会话消息失败（${error?.message ?? error}），本回合跳过注入`,
+      settings.t('warn.appendFailed', { reason: error?.message ?? error }),
     )
     return
   }
@@ -2800,6 +2824,7 @@ function configDocument(settings) {
     },
     workspace: settings.workspace,
     dir: settings.dir,
+    language: settings.language,
     timezone: settings.timezone,
     timeFormat: settings.timeFormat.text,
     maxChars: settings.maxChars,
@@ -2822,47 +2847,58 @@ function configDocument(settings) {
  * is an error the user must see, never a silent fallback.
  * @returns {object} only the keys the request actually carried
  */
-function readConfigPatch(input) {
+function readConfigPatch(input, t) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
-    throw new Error('请求体必须是 JSON 对象（形状同 GET 返回的配置文档）')
+    throw new Error(t('error.config.bodyNotObject'))
   }
   const number = (value, label, min, max) => {
     const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
     if (typeof parsed !== 'number' || !Number.isFinite(parsed)) {
-      throw new Error(`${label} 应为数字（收到 ${describeConfigValue(value)}）`)
+      throw new Error(t('error.config.number', { label, value: describeConfigValue(value, t) }))
     }
     if (!Number.isInteger(parsed)) {
-      throw new Error(`${label} 应为整数（收到 ${describeConfigValue(value)}）`)
+      throw new Error(t('error.config.integer', { label, value: describeConfigValue(value, t) }))
     }
-    if (parsed < min || parsed > max) throw new Error(`${label} 应在 ${min}–${max} 之间（收到 ${parsed}）`)
+    if (parsed < min || parsed > max) {
+      throw new Error(t('error.config.range', { label, min, max, value: parsed }))
+    }
     return parsed
   }
   const bool = (value, label) => {
     if (typeof value !== 'boolean') {
-      throw new Error(`${label} 应为 true/false（收到 ${describeConfigValue(value)}）`)
+      throw new Error(t('error.config.boolean', { label, value: describeConfigValue(value, t) }))
     }
     return value
   }
   const text = (value, label, allowEmpty = false) => {
-    if (typeof value !== 'string') throw new Error(`${label} 应为字符串（收到 ${describeConfigValue(value)}）`)
+    if (typeof value !== 'string') {
+      throw new Error(t('error.config.string', { label, value: describeConfigValue(value, t) }))
+    }
     const trimmed = value.trim()
-    if (!trimmed && !allowEmpty) throw new Error(`${label} 不能为空`)
+    if (!trimmed && !allowEmpty) throw new Error(t('error.config.empty', { label }))
     return trimmed
   }
   const patch = {}
   if (Object.hasOwn(input, 'workspace')) patch.workspace = text(input.workspace, 'workspace', true)
   if (Object.hasOwn(input, 'dir')) patch.dir = text(input.dir, 'dir')
+  if (Object.hasOwn(input, 'language')) {
+    const normalized = normalizeLanguage(input.language)
+    if (normalized === null) {
+      throw new Error(t('error.config.language', { value: describeConfigValue(input.language, t) }))
+    }
+    patch.language = normalized
+  }
   if (Object.hasOwn(input, 'timezone')) {
     const zone = text(input.timezone, 'timezone')
     if (makeZoneFormatter(zone) === null) {
-      throw new Error(`timezone 无效：${zone}（请用 IANA 名称，例如 Asia/Shanghai）`)
+      throw new Error(t('error.config.timezone', { zone }))
     }
     patch.timezone = zone
   }
   if (Object.hasOwn(input, 'timeFormat')) {
     const format = text(input.timeFormat, 'timeFormat')
     if (compileTimeFormat(format) === null) {
-      throw new Error(`timeFormat 无效：${format}（只支持 HH/MM/SS 三个占位）`)
+      throw new Error(t('error.config.timeFormat', { format }))
     }
     patch.timeFormat = format
   }
@@ -2880,10 +2916,15 @@ function readConfigPatch(input) {
   if (Object.hasOwn(input, 'search')) {
     const raw = input.search
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error('search 应为对象（limit/days/maxLines）')
+      throw new Error(t('error.config.searchObject'))
     }
     const unknown = Object.keys(raw).filter((key) => !['limit', 'days', 'maxLines'].includes(key))
-    if (unknown.length > 0) throw new Error(`search 下有未知配置项：${unknown.join('、')}`)
+    if (unknown.length > 0) {
+      throw new Error(t('error.config.unknownKeys', {
+        section: 'search',
+        keys: unknown.join(t('list.separator')),
+      }))
+    }
     const search = {}
     if (Object.hasOwn(raw, 'limit')) search.limit = number(raw.limit, 'search.limit', 1, 200)
     if (Object.hasOwn(raw, 'days')) search.days = number(raw.days, 'search.days', 1, 3650)
@@ -2897,13 +2938,18 @@ function readConfigPatch(input) {
     // only and mapped onto the new key below, so it is never written back.
     const raw = Object.hasOwn(input, 'historiesInjection') ? input.historiesInjection : input.historys
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error('historiesInjection 应为对象（enabled/entries/days/maxChars）')
+      throw new Error(t('error.config.historiesObject'))
     }
     // A `historiesInjection` object carrying `side`/`order`/`header`/`tail`
     // lands in `unknown` and is refused by name instead of being silently
     // persisted.
     const unknown = Object.keys(raw).filter((key) => !HISTORIES_INJECTION_KEYS.includes(key))
-    if (unknown.length > 0) throw new Error(`historiesInjection 下有未知配置项：${unknown.join('、')}`)
+    if (unknown.length > 0) {
+      throw new Error(t('error.config.unknownKeys', {
+        section: 'historiesInjection',
+        keys: unknown.join(t('list.separator')),
+      }))
+    }
     const historiesInjection = {}
     if (Object.hasOwn(raw, 'enabled')) historiesInjection.enabled = bool(raw.enabled, 'historiesInjection.enabled')
     if (Object.hasOwn(raw, 'entries')) historiesInjection.entries = number(raw.entries, 'historiesInjection.entries', 1, 200)
@@ -2921,12 +2967,12 @@ function readConfigPatch(input) {
  * loopback Host (DNS rebinding), same-origin when Origin is present, JSON only
  * for POST (simple requests cannot set it, so no preflight bypass), bounded body.
  */
-function configRequestRejection(request) {
+function configRequestRejection(request, t) {
   const hostHeader = String(request.headers?.host ?? '').trim().toLowerCase()
-  if (!hostHeader) return { status: 403, error: '缺少 Host 头' }
+  if (!hostHeader) return { status: 403, error: t('error.http.hostHeader') }
   const hostName = hostHeader.replace(/:\d+$/, '')
   if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(hostName)) {
-    return { status: 403, error: '只接受来自本机回环地址的请求' }
+    return { status: 403, error: t('error.http.loopbackOnly') }
   }
   const origin = request.headers?.origin
   if (typeof origin === 'string' && origin) {
@@ -2934,22 +2980,22 @@ function configRequestRejection(request) {
     try {
       originHost = new URL(origin).host
     } catch {
-      return { status: 403, error: 'Origin 头格式不合法' }
+      return { status: 403, error: t('error.http.originFormat') }
     }
     // `new URL(origin).host` 的主机名恒为小写，hostHeader 已在上面规范化；
     // 直接比原始 Host 头会把大写 Host（如 LOCALHOST:1234）误报成跨源。
     if (originHost.toLowerCase() !== hostHeader) {
-      return { status: 403, error: '跨来源请求已拒绝' }
+      return { status: 403, error: t('error.http.crossOrigin') }
     }
   }
   if (request.method === 'POST') {
     const type = String(request.headers?.['content-type'] ?? '').toLowerCase()
     if (!type.startsWith('application/json')) {
-      return { status: 415, error: 'POST 需要 content-type: application/json' }
+      return { status: 415, error: t('error.http.contentType') }
     }
     const length = Number(request.headers?.['content-length'] ?? 0)
     if (Number.isFinite(length) && length > CONFIG_BODY_LIMIT) {
-      return { status: 413, error: '请求体过大（上限 64KiB）' }
+      return { status: 413, error: t('error.http.tooLarge') }
     }
   }
   return null
@@ -2998,8 +3044,9 @@ function createConfigHandler(ctx, settings, log) {
         /* the socket is already gone; nothing left to tell */
       }
     }
+    const t = settings.t
     try {
-      const rejection = configRequestRejection(request)
+      const rejection = configRequestRejection(request, t)
       if (rejection) return send(rejection.status, { ok: false, error: rejection.error })
       const liveSettings = () => {
         const { entry } = configEntryOf(ctx)
@@ -3015,7 +3062,7 @@ function createConfigHandler(ctx, settings, log) {
         // Both shapes in one body: a flat document, and `{ok, settings}`.
         return send(200, { ...document, ok: true, settings: document })
       }
-      if (request.method !== 'POST') return send(405, { ok: false, error: '只支持 GET 与 POST' })
+      if (request.method !== 'POST') return send(405, { ok: false, error: t('error.http.method') })
 
       // 按 UTF-8 字节计数并收集原始 Buffer：既不能让一个中文字符按 3 字节绕过
       // 64KiB 上限，也不能把跨 chunk 的多字节字符解码成 U+FFFD。
@@ -3044,32 +3091,29 @@ function createConfigHandler(ctx, settings, log) {
         } catch {
           /* 测试夹具与旧宿主可能没有 destroy */
         }
-        return send(413, { ok: false, error: '请求体过大（上限 64KiB）' })
+        return send(413, { ok: false, error: t('error.http.tooLarge') })
       }
       const raw = Buffer.concat(chunks).toString('utf8')
-      if (!raw.trim()) return send(400, { ok: false, error: '请求体为空：POST 需要完整配置文档' })
+      if (!raw.trim()) return send(400, { ok: false, error: t('error.http.emptyBody') })
       let input
       try {
         input = JSON.parse(raw)
       } catch {
-        return send(400, { ok: false, error: '请求体不是合法 JSON' })
+        return send(400, { ok: false, error: t('error.http.badJson') })
       }
       let patch
       try {
-        patch = readConfigPatch(input)
+        patch = readConfigPatch(input, t)
       } catch (error) {
         return send(400, { ok: false, error: error?.message ?? String(error) })
       }
       if (Object.keys(patch).length === 0) {
-        return send(400, { ok: false, error: '请求体里没有可写入的配置项' })
+        return send(400, { ok: false, error: t('error.http.noPatch') })
       }
 
       const { editor, entry } = configEntryOf(ctx)
       if (!editor || !entry) {
-        return send(501, {
-          ok: false,
-          error: '宿主未提供 configEditor 服务，配置无法持久化；请直接改 profile 的 cordis.patch.yml 后重启 DSH',
-        })
+        return send(501, { ok: false, error: t('error.http.noEditor') })
       }
       let written = null
       try {
@@ -3093,13 +3137,13 @@ function createConfigHandler(ctx, settings, log) {
       } catch (error) {
         const message = String(error?.message ?? error)
         const status = /not volatile|overridden by a home patch|overlay/i.test(message) ? 409 : 400
-        return send(status, { ok: false, error: `写入失败：${message}` })
+        return send(status, { ok: false, error: t('error.http.writeFailed', { reason: message }) })
       }
       const document = configDocument(readConfig(written ?? {}))
       return send(200, { ...document, ok: true, settings: document })
     } catch (error) {
-      log.warn?.(`history-log: 配置端点出错（${error?.message ?? error}）`)
-      send(500, { ok: false, error: `读写出错：${error?.message ?? error}` })
+      log.warn?.(t('warn.configRouteError', { reason: error?.message ?? error }))
+      send(500, { ok: false, error: t('error.http.internal', { reason: error?.message ?? error }) })
     }
   }
 }
@@ -3117,12 +3161,13 @@ function toFailure(error) {
   return result
 }
 
-function failure(value, label) {
-  const code = typeof value?.code === 'string' && value.code ? `（${value.code}）` : ''
-  return [{
-    type: 'text',
-    text: `${label} 失败${code}：${value?.error?.message ?? '未知错误'}`,
-  }]
+function failure(value, label, t) {
+  const code = typeof value?.code === 'string' && value.code ? value.code : ''
+  const message = value?.error?.message ?? t('render.unknownError')
+  const text = code
+    ? t('render.failure', { tool: label, code, message })
+    : t('render.failureNoCode', { tool: label, message })
+  return [{ type: 'text', text }]
 }
 
 /**
@@ -3140,47 +3185,72 @@ function truncationOf(value) {
   }
 }
 
-function paintAdd(value) {
-  if (value.ok === false) return failure(value, 'history_add')
-  const created = value.created ? '（新建文件）' : ''
-  const cut = truncationOf(value).text ? '（超过字数上限，已截断）' : ''
+function paintAdd(value, settings) {
+  const t = settings.t
+  if (value.ok === false) return failure(value, 'history_add', t)
+  const created = value.created ? t('render.add.created') : ''
+  const cut = truncationOf(value).text ? t('render.add.cut') : ''
   return [{
     type: 'text',
-    text: `history_add · ${value.relativePath} · ${value.line}${created}${cut} · 该文件共 ${value.entries} 条`,
+    text: t('render.add.line', {
+      path: value.relativePath,
+      line: value.line,
+      created,
+      cut,
+      count: value.entries,
+    }),
   }]
 }
 
-function paintRead(value) {
-  if (value.ok === false) return failure(value, 'history_read')
+function paintRead(value, settings) {
+  const t = settings.t
+  if (value.ok === false) return failure(value, 'history_read', t)
   if (value.mode === 'recent') {
-    if (!value.content) return [{ type: 'text', text: `## ${value.end}（今天）\n无` }]
+    if (!value.content) {
+      return [{ type: 'text', text: t('render.read.emptyRecent', { date: value.end }) }]
+    }
     // Two independent reasons for an incomplete view, two independent notes.
     const cut = truncationOf(value)
     const notes = []
-    if (cut.rows) notes.push(`只显示最近 ${value.entries} 条`)
-    if (cut.days) notes.push(`只显示最近 ${value.daysShown ?? '?'} 天`)
+    if (cut.rows) notes.push(t('render.read.noteRows', { count: value.entries }))
+    if (cut.days) notes.push(t('render.read.noteDays', { days: value.daysShown ?? '?' }))
     const head = notes.length > 0
-      ? `（${notes.join('；')}，更早的历史用 history_read/history_list 查看）\n`
+      ? t('render.read.notesHead', { notes: notes.join(t('list.semicolon')) })
       : ''
     return [{ type: 'text', text: `${head}${value.content}` }]
   }
   if (!value.exists) {
-    return [{ type: 'text', text: `history_read · ${value.date} 还没有记录（${value.relativePath}）` }]
+    return [{
+      type: 'text',
+      text: t('render.read.missing', { date: value.date, path: value.relativePath }),
+    }]
   }
   const ranged = value.from !== null || value.to !== null
   if (ranged && value.matched === 0) {
     return [{
       type: 'text',
-      text: `history_read · ${value.relativePath} 在 ${rangeLabel(value)} 内没有记录（当天共 ${value.entries} 条）`,
+      text: t('render.read.noMatch', {
+        path: value.relativePath,
+        range: rangeLabel(value),
+        count: value.entries,
+      }),
     }]
   }
   const head = truncationOf(value).rows
-    ? `（只显示最后 ${value.returned}/${value.matched} 条，全文见文件）\n`
+    ? t('render.read.truncated', { returned: value.returned, matched: value.matched })
     : ''
-  const scope = ranged ? ` · ${rangeLabel(value)} 内 ${value.matched} 条` : ''
+  const scope = ranged
+    ? t('render.read.scope', { range: rangeLabel(value), count: value.matched })
+    : ''
   return [{
     type: 'text',
-    text: `${value.relativePath} · ${value.entries} 条${scope}\n${head}${value.content}`,
+    text: t('render.read.body', {
+      path: value.relativePath,
+      count: value.entries,
+      scope,
+      head,
+      content: value.content,
+    }),
   }]
 }
 
@@ -3190,18 +3260,24 @@ function rangeLabel(value) {
   return `${from}–${to}`
 }
 
-function paintList(value) {
-  if (value.ok === false) return failure(value, 'history_list')
+function paintList(value, settings) {
+  const t = settings.t
+  if (value.ok === false) return failure(value, 'history_list', t)
   if (!value.dirExists) {
-    return [{ type: 'text', text: `history_list · ${value.relativeDir} 还不存在（第一条记录会自动创建）` }]
+    return [{ type: 'text', text: t('render.list.missing', { dir: value.relativeDir }) }]
   }
   if (!value.files.length) {
-    return [{ type: 'text', text: `history_list · ${value.relativeDir} 下还没有日志` }]
+    return [{ type: 'text', text: t('render.list.empty', { dir: value.relativeDir }) }]
   }
   const body = value.files
-    .map((file) => `${file.date} · ${file.entries} 条 · ${file.bytes} B · 改于 ${stamp(file.modified)}`)
+    .map((file) => t('render.list.row', {
+      date: file.date,
+      entries: file.entries,
+      bytes: file.bytes,
+      modified: stamp(file.modified, t),
+    }))
     .join('\n')
-  return [{ type: 'text', text: `history_list · 共 ${value.total} 天\n${body}` }]
+  return [{ type: 'text', text: t('render.list.title', { total: value.total, body }) }]
 }
 
 /**
@@ -3211,51 +3287,75 @@ function paintList(value) {
  * day window, so the hint names the number the user can actually change.
  */
 function paintSearch(value, settings) {
-  if (value.ok === false) return failure(value, 'history_search')
-  const stats = `扫描 ${value.daysScanned} 天 · ${value.entriesScanned} 条记录`
+  const t = settings.t
+  if (value.ok === false) return failure(value, 'history_search', t)
+  const stats = t('render.search.stats', {
+    days: value.daysScanned,
+    entries: value.entriesScanned,
+  })
   const notes = []
   if (value.truncated?.rows) {
-    const end = value.sort === 'oldest' ? '最早' : '最新'
-    notes.push(`只显示${end} ${value.returned}/${value.totalHits} 条，缩小 from/to 或加大 limit`)
+    const end = t(value.sort === 'oldest' ? 'render.search.oldest' : 'render.search.newest')
+    notes.push(t('render.search.rowsNote', {
+      end,
+      returned: value.returned,
+      total: value.totalHits,
+    }))
   }
   // `scans` 是 0.7.1 起的完整中止原因列表；旧结果只有 `truncated.scan`，一并兼容。
   const scans = Array.isArray(value.scans)
     ? value.scans
     : (typeof value.truncated?.scan === 'string' ? [value.truncated.scan] : [])
   if (scans.includes('days')) {
-    notes.push(`只扫了最近 ${settings?.searchDays ?? 30} 天，更早的用 from 指定`)
+    notes.push(t('render.search.daysNote', { days: settings?.searchDays ?? 30 }))
   }
   if (scans.includes('lines')) {
-    notes.push(`已达到扫描行数上限 ${settings?.searchMaxLines ?? 200000} 行，请缩小日期范围或调大 search.maxLines`)
+    notes.push(t('render.search.linesNote', { max: settings?.searchMaxLines ?? 200000 }))
   }
   if (scans.includes('budget')) {
-    notes.push(`扫描超过 ${SEARCH_BUDGET_MS / 1000} 秒预算已提前停止，请缩小日期范围或改用关键词`)
+    notes.push(t('render.search.budgetNote', { seconds: SEARCH_BUDGET_MS / 1000 }))
   }
-  const tail = notes.length > 0 ? `（${notes.join('；')}）` : ''
+  const tail = notes.length > 0
+    ? t('render.parens', { text: notes.join(t('list.semicolon')) })
+    : ''
   if (value.totalHits === 0) {
     // 0 命中也要说清楚扫描是否被截断（预算/行数/天数），否则调用方会误以为查全了。
-    return [{ type: 'text', text: `history_search · 没有找到「${value.query}」（${stats}）${tail}` }]
+    return [{
+      type: 'text',
+      text: t('render.search.none', { query: value.query, stats, tail }),
+    }]
   }
-  const lines = [`history_search · "${value.query}" · 命中 ${value.totalHits} 条（${stats}）`]
+  const lines = [t('render.search.title', { query: value.query, total: value.totalHits, stats })]
   if (tail) lines.push(tail)
   if (value.content) lines.push(value.content)
   return [{ type: 'text', text: lines.join('\n') }]
 }
 
 /** `2026-11-02T23:01:54.000Z` -> `2026-11-02 23:01` (UTC, as recorded). */
-function stamp(iso) {
-  if (typeof iso !== 'string') return '未知'
+function stamp(iso, t) {
+  if (typeof iso !== 'string') return t('render.unknownTime')
   const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(iso)
   return match ? `${match[1]} ${match[2]}` : iso
 }
 
-function paintStatus(value) {
-  if (value.ok === false) return failure(value, 'history_status')
-  const dir = value.dirExists ? '目录存在' : '目录不存在'
-  const today = value.exists ? `今天 ${value.entries} 条` : '今天还没有记录'
+function paintStatus(value, settings) {
+  const t = settings.t
+  if (value.ok === false) return failure(value, 'history_status', t)
+  const dir = value.dirExists ? t('render.status.dirExists') : t('render.status.dirMissing')
+  const today = value.exists
+    ? t('render.status.todayEntries', { count: value.entries })
+    : t('render.status.todayEmpty')
   return [{
     type: 'text',
-    text: `history_status · ${value.workspace}\n${dir} · ${value.date}（${value.time} · ${value.timezone}）${today} · ${value.relativePath}`,
+    text: t('render.status.line', {
+      workspace: value.workspace,
+      dir,
+      date: value.date,
+      time: value.time,
+      timezone: value.timezone,
+      today,
+      path: value.relativePath,
+    }),
   }]
 }
 
@@ -3276,18 +3376,24 @@ export function apply(ctx, config = {}) {
   const tools = [
     {
       name: 'history_add',
-      description:
-        `往当前工作区的 ${settings.dir}/<日期>.md 追加一条对话流水。每个用户回合至少调用一次，且一回合可以多次调用：一个事件一条，按发生顺序追加，不要为了「只记一次」而合并或漏记。text 写一句话摘要（中文，讲清「用户要什么 + 结果/关键结论」，尽量 ≤${settings.maxChars} 字：这是软限制，超出也会照原样写入，只是读取时默认只看前 ${settings.maxChars} 字）。时间自动按配置的 timeFormat（${settings.timeFormat.text}）写入，目录和文件不存在自动创建（新文件带 "# 日期" 标题）；换行会压成一行、重复的时间前缀会去掉。读取时每条默认只显示前 ${settings.maxChars} 字，需要全文用 history_read 的 full:true。疑似密码/token/隐私的摘要会被拒绝。补记旧日期时再传 date/time。用户说不要记录时跳过本回合。`,
+      description: settings.t('tool.history_add.description', {
+        dir: settings.dir,
+        maxChars: settings.maxChars,
+        timeFormat: settings.timeFormat.text,
+      }),
       parameters: {
         type: 'object',
         properties: {
-          text: { type: 'string', description: `一句话摘要（尽量 ≤${settings.maxChars} 字；软限制，超出照存不截断。写入前会压成一行并去掉重复的时间前缀，读取时默认只显示前 ${settings.maxChars} 字，全文用 full:true）` },
-          date: { type: 'string', description: '可选，补记某天，格式 YYYY-MM-DD；默认今天' },
-          time: { type: 'string', description: '可选，补记时间 HH:mm 或 HH:mm:ss；默认当前时间（补记旧日期时必填）' },
+          text: {
+            type: 'string',
+            description: settings.t('tool.history_add.param.text', { maxChars: settings.maxChars }),
+          },
+          date: { type: 'string', description: settings.t('tool.history_add.param.date') },
+          time: { type: 'string', description: settings.t('tool.history_add.param.time') },
         },
         required: ['text'],
       },
-      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintAdd(value) },
+      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintAdd(value, settings) },
       async execute(args = {}, exec) {
         try {
           return await addHistory(ctx, settings, args, exec)
@@ -3298,19 +3404,28 @@ export function apply(ctx, config = {}) {
     },
     {
       name: 'history_read',
-      description:
-        `读取流水日志。默认（不传 date、from、to）返回最近的多日视图：按日期升序分组，形如“## YYYY-MM-DD”后跟当天条目，今天标“（今天）”，没有记录的日期写“无”；从今天往前取到至少 ${settings.recentEntries} 条（最多回看 ${settings.recentDays} 天），因此凌晨也能直接看到昨天及更早的记录。传 date 时只读那一天；可用 from/to（HH:mm 或 HH:mm:ss，含端点）只取某个时间段（单日）；tail 在多日视图里也生效，按条数从最新一端截取；每条默认只显示前 ${settings.maxChars} 字，超出的写成 “…(剩余 n 字)”；传 full:true 返回未截断的全文。不会创建文件。`,
+      description: settings.t('tool.history_read.description', {
+        recentEntries: settings.recentEntries,
+        recentDays: settings.recentDays,
+        maxChars: settings.maxChars,
+      }),
       parameters: {
         type: 'object',
         properties: {
-          date: { type: 'string', description: '可选，只读某一天 YYYY-MM-DD；省略且不带 from/to 时返回多日最近视图' },
-          tail: { type: 'number', description: `可选，最多返回最后多少条，默认 ${settings.readEntries}，范围 1–1000` },
-          from: { type: 'string', description: '可选，时间段起点 HH:mm 或 HH:mm:ss（含），例如 09:00；省略表示从当天第一条开始' },
-          to: { type: 'string', description: '可选，时间段终点 HH:mm 或 HH:mm:ss（含），例如 12:30；省略表示到当天最后一条' },
-          full: { type: 'boolean', description: `可选，true = 每条返回完整正文（默认只显示前 ${settings.maxChars} 字，其余写成 “…(剩余 n 字)”）` },
+          date: { type: 'string', description: settings.t('tool.history_read.param.date') },
+          tail: {
+            type: 'number',
+            description: settings.t('tool.history_read.param.tail', { readEntries: settings.readEntries }),
+          },
+          from: { type: 'string', description: settings.t('tool.history_read.param.from') },
+          to: { type: 'string', description: settings.t('tool.history_read.param.to') },
+          full: {
+            type: 'boolean',
+            description: settings.t('tool.history_read.param.full', { maxChars: settings.maxChars }),
+          },
         },
       },
-      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintRead(value) },
+      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintRead(value, settings) },
       async execute(args = {}, exec) {
         try {
           return await readHistory(ctx, settings, args, exec)
@@ -3321,15 +3436,17 @@ export function apply(ctx, config = {}) {
     },
     {
       name: 'history_list',
-      description:
-        `列出当前工作区 ${settings.dir}/ 下按日期命名的日志文件（日期倒序），带每份的条数、大小和修改时间。`,
+      description: settings.t('tool.history_list.description', { dir: settings.dir }),
       parameters: {
         type: 'object',
         properties: {
-          limit: { type: 'number', description: `可选，最多列出多少天，默认 ${settings.listLimit}` },
+          limit: {
+            type: 'number',
+            description: settings.t('tool.history_list.param.limit', { listLimit: settings.listLimit }),
+          },
         },
       },
-      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintList(value) },
+      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintList(value, settings) },
       async execute(args = {}, exec) {
         try {
           return await listHistory(ctx, settings, args, exec)
@@ -3340,19 +3457,33 @@ export function apply(ctx, config = {}) {
     },
     {
       name: 'history_search',
-      description:
-        `按内容检索当前工作区的流水日志（${settings.dir}/<日期>.md）：只匹配条目正文（每行“[时间] ”之后的一句话摘要），日期标题和手写行不参与；默认忽略大小写，regex:true 时把 query 当 JS 正则。结果按日期倒序分组（sort:'oldest' 时整体改为正序），单次最多返回 ${settings.searchLimit} 条，超过时 totalHits 仍是真实命中数；每条默认只显示前 ${settings.maxChars} 字，full:true 不截断、返回完整正文。默认回看最近 ${settings.searchDays} 天，更早的日期用 from 指定；扫描行数超过上限或耗时超过 5 秒会提前停止，并在 truncated.scan/scans 里标记原因；regex:true 时含嵌套量词、交替重复等危险构造的正则会被拒绝（EINVAL）。不会创建或修改文件。查某天或某个时间段有哪些记录请用 history_read，只看有哪些日志文件请用 history_list。`,
+      description: settings.t('tool.history_search.description', {
+        dir: settings.dir,
+        searchLimit: settings.searchLimit,
+        maxChars: settings.maxChars,
+        searchDays: settings.searchDays,
+      }),
       parameters: {
         type: 'object',
         properties: {
-          query: { type: 'string', description: '要检索的关键词，1–200 字；regex:true 时按 JS 正则解释' },
-          regex: { type: 'boolean', description: '可选，true = query 按正则解释（仍受 ignoreCase 影响）；编译失败或含危险构造（嵌套量词/交替重复）返回 EINVAL' },
-          ignoreCase: { type: 'boolean', description: '可选，默认 true = 忽略大小写' },
-          from: { type: 'string', description: '可选，起始日期 YYYY-MM-DD（含）；省略时默认回看 searchDays 天' },
-          to: { type: 'string', description: '可选，结束日期 YYYY-MM-DD（含）' },
-          limit: { type: 'number', description: `可选，最多返回多少条，默认 ${settings.searchLimit}，范围 1–200` },
-          sort: { type: 'string', enum: ['newest', 'oldest'], description: '可选，newest=日期倒序（默认，从最新一端取）；oldest=日期正序' },
-          full: { type: 'boolean', description: `可选，true = 每条返回完整正文（默认只显示前 ${settings.maxChars} 字，其余写成 “…(剩余 n 字)”）` },
+          query: { type: 'string', description: settings.t('tool.history_search.param.query') },
+          regex: { type: 'boolean', description: settings.t('tool.history_search.param.regex') },
+          ignoreCase: { type: 'boolean', description: settings.t('tool.history_search.param.ignoreCase') },
+          from: { type: 'string', description: settings.t('tool.history_search.param.from') },
+          to: { type: 'string', description: settings.t('tool.history_search.param.to') },
+          limit: {
+            type: 'number',
+            description: settings.t('tool.history_search.param.limit', { searchLimit: settings.searchLimit }),
+          },
+          sort: {
+            type: 'string',
+            enum: ['newest', 'oldest'],
+            description: settings.t('tool.history_search.param.sort'),
+          },
+          full: {
+            type: 'boolean',
+            description: settings.t('tool.history_search.param.full', { maxChars: settings.maxChars }),
+          },
         },
         required: ['query'],
       },
@@ -3367,12 +3498,12 @@ export function apply(ctx, config = {}) {
     },
     {
       name: 'history_status',
-      description: `查看流水日志的当前状态：工作区（配置的 workspace 或会话目录）、${settings.dir}/ 目录是否存在、今天文件路径与条数、当前时区时间。`,
+      description: settings.t('tool.history_status.description', { dir: settings.dir }),
       parameters: {
         type: 'object',
         properties: {},
       },
-      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintStatus(value) },
+      output: { schema: { type: 'object', additionalProperties: true }, render: (args, value) => paintStatus(value, settings) },
       async execute(args = {}, exec) {
         try {
           return await statusHistory(ctx, settings, args, exec)
@@ -3397,7 +3528,7 @@ export function apply(ctx, config = {}) {
     const guarded = {
       ...definition,
       async execute(args = {}, exec) {
-        if (subagentBlocked(exec?.agent, settings)) return subagentDenied(definition.name)
+        if (subagentBlocked(exec?.agent, settings)) return subagentDenied(definition.name, settings.t)
         return execute(args, exec)
       },
     }
@@ -3440,7 +3571,7 @@ export function apply(ctx, config = {}) {
         warnOnce(
           warn,
           `pre-step:${error?.code ?? error?.message ?? error}`,
-          `history-log: 注入 <historylogs> 失败（${error?.message ?? error}），本步跳过`,
+          settings.t('warn.preStepError', { reason: error?.message ?? error }),
         )
         return decision
       }
@@ -3454,7 +3585,7 @@ export function apply(ctx, config = {}) {
       ctx.on('agent/pre-step', handler, { global: true })
       return true
     } catch (error) {
-      log.warn?.(`history-log: 注册 agent/pre-step 监听失败（${error?.message ?? error}）`)
+      log.warn?.(settings.t('warn.registerPreStep', { reason: error?.message ?? error }))
       return false
     }
   }
@@ -3473,12 +3604,12 @@ export function apply(ctx, config = {}) {
     const warn = log.warn?.bind(log)
     const handler = (session, event) => {
       try {
-        onSessionEvent(session, event, warn)
+        onSessionEvent(session, event, warn, settings.t)
       } catch (error) {
         warnOnce(
           warn,
           `session-event:${error?.code ?? error?.message ?? error}`,
-          `history-log: 处理 session/event 失败（${error?.message ?? error}）`,
+          settings.t('warn.sessionEventError', { reason: error?.message ?? error }),
         )
       }
     }
@@ -3486,7 +3617,7 @@ export function apply(ctx, config = {}) {
       ctx.on('session/event', handler, { global: true })
       return true
     } catch (error) {
-      log.warn?.(`history-log: 注册 session/event 监听失败（${error?.message ?? error}），旧 <historylogs> 不会自动退休`)
+      log.warn?.(settings.t('warn.registerSessionEvent', { reason: error?.message ?? error }))
       return false
     }
   }
@@ -3519,7 +3650,10 @@ export function apply(ctx, config = {}) {
       }
       return true
     } catch (error) {
-      log.warn?.(`history-log: 注册 ${CONFIG_ROUTE} 失败（${error?.message ?? error}），设置面板无法读写配置`)
+      log.warn?.(settings.t('warn.registerRoute', {
+        route: CONFIG_ROUTE,
+        reason: error?.message ?? error,
+      }))
       return false
     }
   }
@@ -3541,22 +3675,28 @@ export function apply(ctx, config = {}) {
       })
       routeReady = true
     } catch (error) {
-      log.warn?.(
-        `history-log: ctx.inject('webServer') 不可用（${error?.message ?? error}），${CONFIG_ROUTE} 未注册`,
-      )
+      log.warn?.(settings.t('warn.injectWebServer', {
+        route: CONFIG_ROUTE,
+        reason: error?.message ?? error,
+      }))
     }
   }
 
-  const routeNote = routeReady ? '' : `，配置端点未注册（宿主没有 webServer），设置面板只读`
+  const routeNote = routeReady ? '' : settings.t('log.note.route')
   const historyNote = !preStepRegistered
-    ? '，<historylogs> 会话注入监听注册失败'
+    ? settings.t('log.note.preStepFailed')
     : !retireRegistered
-      ? '，<historylogs> 注入已开，但 session/event 监听注册失败（旧块不会退休）'
+      ? settings.t('log.note.retireFailed')
       : settings.historiesInjectionEnabled
-        ? '，已开启 <historylogs> 注入（有新输入时在最新位置注入一份，旧块以空 developer 退休）'
-        : '，未开启 <historylogs> 自动注入（只退休旧块，不注入）'
+        ? settings.t('log.note.injectOn')
+        : settings.t('log.note.injectOff')
   log.info?.(
-    `dsh-history-log: 已注册 ${tools.length} 个工具，目录 ${settings.dir}，时间格式 ${settings.timeFormat.text}，时区 ${settings.timezone}`
+    settings.t('log.registered', {
+      count: tools.length,
+      dir: settings.dir,
+      format: settings.timeFormat.text,
+      timezone: settings.timezone,
+    })
     + historyNote
     + routeNote,
   )

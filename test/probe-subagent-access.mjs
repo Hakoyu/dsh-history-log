@@ -77,7 +77,7 @@ async function boot(config = {}, { workspace = false } = {}) {
   const host = fakeHost(root)
   // 用例 6 没有 exec.agent，插件拿不到 workingDirectory 时会退到 process.cwd()；
   // 把本 host 自己的临时目录写进配置，断言仍在同一套 fake host 里完成。
-  apply(host.ctx, workspace ? { ...config, workspace: root } : config)
+  apply(host.ctx, { language: 'zh', ...(workspace ? { ...config, workspace: root } : config) })
   // 注册层仍注册 5 个工具（隐藏由宿主按 `when` 过滤，插件不跳过注册），顺序也不变。
   assert.deepEqual([...host.tools.keys()], TOOLS, `5 个工具都应注册且顺序不变：${[...host.tools.keys()]}`)
   const when = host.registrations.get(TOOLS[0]).when

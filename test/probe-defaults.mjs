@@ -92,7 +92,7 @@ function fakeHost(root) {
 async function boot(config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-defaults-'))
   const host = fakeHost(root)
-  apply(host.ctx, { timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
+  apply(host.ctx, { language: 'zh', timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
   return { root, ...host }
 }
 

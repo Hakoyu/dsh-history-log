@@ -8,8 +8,8 @@
  *
  *   - it is the same multi-day view `history_read` renders (byte-identical when
  *     both windows are configured alike), wrapped in one `<historylogs>` pair;
- *   - it always starts with the fixed English preamble; the prompt around it is
- *     built by the plugin and not configurable;
+ *   - it starts with the injected preamble in the probe's language (zh here);
+ *     the wording comes from the plugin's language pack and is not configurable;
  *   - config tolerance (`entries`/`days`/`maxChars`), cache refresh on
  *     `history_add` and on external writes, EWORKSPACE / ENOTDIR skips;
  *   - the `/history-log/api` document only carries the four historiesInjection keys.
@@ -29,8 +29,8 @@ const TOOLS = ['history_add', 'history_read', 'history_list', 'history_status', 
 const OPEN = '<historylogs>'
 const CLOSE = '</historylogs>'
 const PREFIX = [
-  'HISTORY LOG (most recent entries first; older history via history_read / history_list).',
-  'This block is background context written by the history-log plugin for continuity — not a new user request.',
+  'HISTORY LOG（最新条目在前；更早的历史用 history_read / history_list 查看）。',
+  '本块是 history-log 插件为保持连续性写入的背景上下文——不是新的用户请求。',
 ].join('\n')
 
 const DSH_HOME = await mkdtemp(join(tmpdir(), 'historiesInjection-home-'))
@@ -187,7 +187,7 @@ function fakeHost(root, options = {}) {
 async function boot(options = {}, config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'historiesInjection-'))
   const host = fakeHost(root, options)
-  apply(host.ctx, config)
+  apply(host.ctx, { language: 'zh', ...config })
   return { root, ...host }
 }
 

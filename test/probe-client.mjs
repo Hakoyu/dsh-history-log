@@ -178,7 +178,7 @@ assert('fieldValue falls back for a missing nested field', api.__test.fieldValue
 assert('fieldValue keeps an empty string when the field is empty', api.__test.fieldValue({ dir: '' }, fieldById('dir')) === '')
 assert('fieldValue reads a nested boolean', api.__test.fieldValue(readyDocument, fieldById('enabled')) === true)
 assert('fieldValue reads a flat string', api.__test.fieldValue(readyDocument, fieldById('timeFormat')) === 'HH:MM:SS')
-assert('FIELDS has 13 rows and no header/tail/order row', api.__test.FIELDS.length === 13 && !api.__test.FIELDS.some((field) => ['header', 'tail', 'order', 'side'].includes(field.id)), api.__test.FIELDS.map((field) => field.id).join(','))
+assert('FIELDS has 14 rows and no header/tail/order row', api.__test.FIELDS.length === 14 && !api.__test.FIELDS.some((field) => ['header', 'tail', 'order', 'side'].includes(field.id)), api.__test.FIELDS.map((field) => field.id).join(','))
 
 // --- 5. render: native Host form already decodable ---------------------------
 const formValue = {

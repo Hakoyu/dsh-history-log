@@ -5,6 +5,9 @@
     - id: history-log
       name: "@local/dsh-history-log"
       config:
+        # 输出语言：auto 跟随系统语言（zh* 为中文，其余英文）、zh / en 固定为中文 / 英文；
+        # 默认 en，只影响插件自身的输出（工具描述、错误、渲染、注入前言），本面板跟随宿主界面语言。
+        language: en
         dir: .historylogs
         timezone: Asia/Shanghai
         timeFormat: HH:MM:SS  # 记录时间格式：HH/MM/SS，分隔符支持 : . - _ / 与空格（如 HH/MM/SS）

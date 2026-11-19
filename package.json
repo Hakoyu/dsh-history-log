@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-history-log",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "private": true,
   "description": "Turn-by-turn history for a DSH workspace: .historylogs records, a <historylogs> block injected on new input, history_add/history_read/history_list/history_search/history_status, and a settings panel.",
   "type": "module",
@@ -12,13 +12,15 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./package.json": "./package.json",
-    "./locale/*.json": "./locale/*.json"
+    "./locale/*.json": "./locale/*.json",
+    "./i18n/*": "./i18n/*"
   },
   "files": [
     "index.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
+    "i18n/",
     "README.md",
     "test/"
   ],

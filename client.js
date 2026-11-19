@@ -1,8 +1,9 @@
 // dsh-history-log — Web UI half: the "历史日志" section of the DSH settings panel.
 //
 // One seat (`settings.section`) adds the sidebar row whose body edits this
-// plugin's config: the automatic `<historylogs>` injection, the clock format and
-// the read-back range of `history_read`.
+// plugin's config: the output language (`language`, default `en`), the automatic
+// `<historylogs>` injection, the clock format and the read-back range of
+// `history_read`.
 //
 // Reads/writes use the Host settings service when it serves a decoded namespace
 // of this plugin (writes go through `form.mutate(...)`, so the Host keeps
@@ -49,6 +50,11 @@ window.__ModuleLoader__.load({
     const TEXT = {
       '历史日志': 'History Log',
       '把 .historylogs 流水注入到本轮请求的最新位置，并控制 history_read 的读取范围。': 'Injects the .historylogs log at the newest position of the current request and controls what history_read returns.',
+
+      '通用': 'General',
+      '语言': 'Language',
+      '默认 en。auto 跟随系统语言（zh* 为中文，其余为英文），zh / en 固定为中文 / 英文；只影响插件自身的输出（工具描述、注入前言、错误与渲染），本面板跟随宿主界面语言。': 'Defaults to en. auto follows the system language (zh* is Chinese, anything else English); zh / en force Chinese / English. Only affects the plugin output (tool descriptions, injection preamble, errors and rendering); this panel follows the Host interface language.',
+      '只能是 auto / zh / en': 'Must be auto / zh / en',
 
       '自动历史注入': 'Automatic injection',
       '启用自动注入': 'Enable automatic injection',
@@ -133,7 +139,8 @@ window.__ModuleLoader__.load({
       } catch {
         /* fall through */
       }
-      return 'zh'
+      // 默认 en：宿主界面语言不可得时按 language 的默认口径回退（PLAN-09）。
+      return 'en'
     }
 
     function format(template, params) {
@@ -209,6 +216,19 @@ window.__ModuleLoader__.load({
     // document the Host/channel returns, so the shape stays the plugin's
     // (`historiesInjection.*` is the nested section config; the rest is flat).
     const FIELDS = [
+      {
+        id: 'language',
+        group: 'general',
+        path: ['language'],
+        kind: 'text',
+        fallback: 'en',
+        // 与 index.js 的 readConfig 同口径：只接受 auto / zh / en；非法值由服务端
+        // 回退 en 并 warn，这里先本地拦住，让用户在面板上就看到原因。
+        pattern: /^(auto|zh|en)$/,
+        invalidHint: '只能是 auto / zh / en',
+        label: '语言',
+        hint: '默认 en。auto 跟随系统语言（zh* 为中文，其余为英文），zh / en 固定为中文 / 英文；只影响插件自身的输出（工具描述、注入前言、错误与渲染），本面板跟随宿主界面语言。',
+      },
       {
         id: 'enabled',
         group: 'inject',
@@ -351,6 +371,7 @@ window.__ModuleLoader__.load({
     ]
 
     const GROUPS = [
+      { id: 'general', label: '通用' },
       { id: 'inject', label: '自动历史注入' },
       { id: 'read', label: '流水读取' },
       { id: 'search', label: '搜索' },
@@ -1056,6 +1077,7 @@ window.__ModuleLoader__.load({
       readPath,
       format,
       makeTranslator,
+      detectLocale,
       initialState,
     })
     return module.exports

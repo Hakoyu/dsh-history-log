@@ -55,7 +55,7 @@ const exec = { agent: { id: 'agent-probe', session: 'session-probe' } }
 async function boot(config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-probe-'))
   const host = fakeHost(root)
-  apply(host.ctx, { timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
+  apply(host.ctx, { language: 'zh', timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
   return { root, ...host }
 }
 

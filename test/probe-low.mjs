@@ -53,7 +53,7 @@ const exec = { agent: { id: 'agent-low', session: 'session-low' } }
 async function boot(config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-low-'))
   const { ctx, tools } = fakeHost(root)
-  apply(ctx, { timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
+  apply(ctx, { language: 'zh', timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
   return { root, tools }
 }
 
@@ -157,7 +157,7 @@ const ctx = {
   workingDirectory: { async ensure() { return root }, get() { return root } },
   systemPrompt: { context() { return () => {} } },
 }
-apply(ctx, {})
+apply(ctx, { language: 'zh' })
 const exec = { agent: { id: 'child', session: 'child' } }
 for (let index = 1; index <= Number(count); index += 1) {
   const value = await tools.get('history_add').execute({ text: tag + '-' + index }, exec)

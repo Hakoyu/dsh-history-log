@@ -45,8 +45,8 @@ import { join } from 'node:path'
 import { __historyState, apply } from '../index.js'
 
 const PREFIX = [
-  'HISTORY LOG (most recent entries first; older history via history_read / history_list).',
-  'This block is background context written by the history-log plugin for continuity — not a new user request.',
+  'HISTORY LOG（最新条目在前；更早的历史用 history_read / history_list 查看）。',
+  '本块是 history-log 插件为保持连续性写入的背景上下文——不是新的用户请求。',
 ].join('\n')
 const OPEN = '<historylogs>'
 const CLOSE = '</historylogs>'
@@ -229,7 +229,7 @@ function freshPlugin() {
 async function boot(options = {}, config = {}, plugin = { apply, __historyState }) {
   const root = await mkdtemp(join(tmpdir(), 'history-inject-'))
   const host = fakeHost(root, options)
-  plugin.apply(host.ctx, config)
+  plugin.apply(host.ctx, { language: 'zh', ...config })
   return { root, ...host, state: () => plugin.__historyState() }
 }
 
@@ -469,7 +469,7 @@ function assertNoOutOfStepDeveloper(session) {
   assert.equal(message.content.length, 1)
   assert.equal(message.content[0].type, 'text')
   const text = textOf(message)
-  assert.ok(text.startsWith(PREFIX), '文本必须以固定英文提示词开头：' + text.slice(0, 80))
+  assert.ok(text.startsWith(PREFIX), '文本必须以固定提示词开头：' + text.slice(0, 80))
   assert.ok(text.includes(OPEN + '\n'), '提示词之后跟随 <historylogs> 块')
   assert.ok(text.trimEnd().endsWith(CLOSE), '块必须以 </historylogs> 收尾：' + text.slice(-40))
   assert.match(text, /第一轮写下的记录/)
@@ -650,7 +650,7 @@ function assertNoOutOfStepDeveloper(session) {
   const session = fakeSession('session-toggle', root)
   try {
     const enabledHost = fakeHost(root, { session })
-    apply(enabledHost.ctx, { historiesInjection: { enabled: true } })
+    apply(enabledHost.ctx, { language: 'zh', historiesInjection: { enabled: true } })
     await call(enabledHost.tools, session, 'history_add', { text: '同轮切换开关', time: '09:06:00' })
     await runStep(enabledHost, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
     const injectedSeq = live(session)[0].seq
@@ -659,7 +659,7 @@ function assertNoOutOfStepDeveloper(session) {
     // The panel writes the config and the host re-applies the plugin on the
     // same session (module-level turn state still remembers turn 1).
     const disabledHost = fakeHost(root, { session })
-    apply(disabledHost.ctx, { historiesInjection: { enabled: false } })
+    apply(disabledHost.ctx, { language: 'zh', historiesInjection: { enabled: false } })
     const disabledClaim = claimInput()
     const decision = await runStep(disabledHost, session, { turn: 2, stepNumber: 1, claimed: [disabledClaim] })
     assert.deepEqual(decision, { kind: 'enter', messages: [disabledClaim] }, '关闭开关后不注入')

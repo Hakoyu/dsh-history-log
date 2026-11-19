@@ -217,7 +217,53 @@ search:
 
 `timezone` 与 `timeFormat` 是唯一的两个「配置写错会让工具不可用」的项，现在都不再致命：
 非法值回退默认并 warn 一条，插件继续加载（详见上面「时间格式」一节）。其余数值项
-（`maxChars`、`readEntries` 等）一律走 `clampInt` 收敛到合法区间。
+（`maxChars`、`readEntries` 等）一律走 `clampInt` 收敛到合法区间。`language` 同理：
+非法值 warn 一条后按 `en` 运行，不会让插件加载失败（详见下一节）。
+
+## 语言包与 `language`（i18n）
+
+运行期文案在 `i18n/`——**不是** `locale/*.json`：后者是宿主插件元信息（标题 / 描述），
+由宿主按界面语言挑选，和插件输出无关。
+
+```
+i18n/
+  index.js   # 语言选择 + t() + 键集检查
+  zh.js      # 中文包（162 键）
+  en.js      # 英文包（162 键，默认）
+  check.js   # node i18n/check.js：zh 与 en 的键集必须完全一致
+```
+
+- `i18n/index.js` 导出 `LANGUAGES`（`auto` / `zh` / `en`）、`DEFAULT_LANGUAGE = 'en'`、
+  `normalizeLanguage()`（去空白 + 小写；`undefined` 视为默认值，其它非法值返回 `null`）、
+  `systemLocale()`（`Intl.DateTimeFormat().resolvedOptions().locale`，取不到返回空串）、
+  `resolveLanguage()`（`auto` 时 locale 以 `zh` 开头为 `zh`，否则 `en`；`zh` / `en` 直接采用）、
+  `createTranslator(language, { warn, locale })`（两个选项都可选，`warn` 仅供开发 / 测试），
+  以及给检查脚本用的 `missingKeys()` / `assertBundleKeys()`。
+- `t(key, params)` 用 `{name}` 占位符插值：占位符名必须是字母/下划线开头，`params` 里没有的
+  占位符**原样保留**，所以 `historiesInjection.{enabled,maxChars}` 这类字面量不会被破坏。
+- **缺键回退**：先在所选语言包里找，找不到退到 `en`；两边都没有就原样返回 key。
+  `createTranslator(language, { warn, locale })` 支持可选的 `warn` 回调（开发 / 测试用，同一个
+  缺失的 key 只报一次）；生产路径 `readConfig` 调用的是 `createTranslator(locale)`、**没有传
+  `warn`**，所以运行期不会因为缺键刷警告。`zh` 与 `en` 的键集由 `node i18n/check.js` 强制一致。
+- 键按用途分组：`tool.*`（5 个工具的描述与参数说明）、`error.*`（含 `error.config.*` 与
+  `error.http.*`）、`render.*`（工具返回正文与失败渲染）、`inject.*`（注入前言、`（今天）`、
+  截断提示）、`warn.*`、`log.*`、`label.*`、`list.*`、`state.*`、`value.*`。
+- **不翻译**：工具名、参数名、返回字段与 `code`、`<historylogs>` 标签、`.historylogs` 目录、
+  `[HH:MM:SS]` 时间戳与日志前缀 `history-log:`；`truncated.scan` 的 `budget` / `lines` / `days`
+  这类枚举值也保持英文（只有说明文案翻译）。
+
+### 配置解析
+
+- `readConfig` **先**解 `language`（`normalizeLanguage` → 缺省 `en`；非法值记入
+  `settings.warnings` 并按 `en` 运行），再建 translator——之后所有 warn（`warn.language`、
+  时区 / 时间格式回退、数值 clamp 等）都已经用选定语言，不会出现「先中文后英文」的混排。
+- `settings` 里同时保留 `language`（面板读写的配置值，`auto` 原样保留）与 `locale`
+  （真正使用的语言包 `zh` / `en`），`t` 绑定到 `locale`。`auto` 只在插件装载时解析一次。
+- `GET /history-log/api` 的配置文档带 `language`；`POST` 走 `readConfigPatch`，非法值抛
+  `error.config.language` → 400 + 原因文案（随当前 `language`），**不像读配置那样静默回退**：
+  面板写入必须让用户看到原因。
+- 面板（`client.js`）的「语言」行同口径校验 `/^(auto|zh|en)$/`、fallback `en`；面板自身文案
+  跟随宿主界面语言（`detectLocale` 取宿主 locale，取不到回退 `en`），与 `language` 相互独立。
 
 ## 子代理访问（`allowSubagents`）
 
@@ -260,6 +306,7 @@ agent-presets 20，第三方取 40 排在它们后面）。
 
 | 分组 | 项 | 说明 |
 | --- | --- | --- |
+| 通用 | `language` | 插件输出语言（`auto` / `zh` / `en`，默认 `en`）：只影响工具描述、错误、渲染与注入前言；本面板文案跟随宿主界面语言 |
 | 自动历史注入 | `historiesInjection.enabled` | **默认开启**（0.7.1 起）：有新输入的轮次把 `<historylogs>…</historylogs>` 注入到**本轮请求的最新位置**（宿主 append 落盘，界面可见），上一份在同一模型步骤内以空 `developer` 节点退休；开启注入时，同一轮输入未变不重复注入、没有新输入时既不注入也不退休；关闭后（有输入时）只退休旧块、不注入 |
 | | `historiesInjection.entries` / `historiesInjection.days` | 至少展示多少条（1–200）/ 最多回看多少天（1–90） |
 | | `historiesInjection.maxChars` | 整段字符上限（200–20000） |
@@ -296,7 +343,8 @@ agent-presets 20，第三方取 40 排在它们后面）。
   旁边有「重试」。加载失败同样有错误条与「重试」，不是空表格。
 - 文案以中文原文作 key：面板正文的中英字典在 `client.js` 里（注册到 `settings.historyLog`
   命名空间），`locale/zh.json` / `locale/en.json` 只带插件的元信息（标题/描述）。没有 locale
-  服务的宿主上自动退化为现场判断语言，不报错。
+  服务的宿主上自动退化为现场判断语言（取不到按 `en` 显示），不报错。服务端运行期文案
+  （工具描述、错误、渲染、注入前言）不在这里，见「语言包与 `language`（i18n）」。
 - 样式只用主题变量（`--dsw-alias-*`、`--dsw-radius-*`），没有写死颜色，深色/浅色主题
   跟随宿主。
 - 老宿主（不认 `dsh.client` 的版本）只是不加载 `client.js`，主进程侧五个工具与
@@ -312,9 +360,8 @@ true)`），`apply` 重新注册五个工具与 `agent/pre-step` 监听。**客�
 
 让它生效（装到这个 Profile 要走的正是这两步，顺序别反）：
 
-1. 重新安装 bundle，让 `client.js` / `locale/*.json` 进到 profile 的 generation 里
-   （安装器只复制 `package.json` 的 `files` 列出的文件，`client.js` 与 `locale/*.json`
-   已经在里面）：
+1. 重新安装 bundle，让 `client.js` / `locale/*.json` / `i18n/` 进到 profile 的 generation 里
+   （安装器只复制 `package.json` 的 `files` 列出的文件，这三项已经在里面）：
 
    ```
    plugin_manager remove_bundle target="@local/dsh-history-log"
@@ -330,7 +377,7 @@ true)`），`apply` 重新注册五个工具与 `agent/pre-step` 监听。**客�
 
 ```
 ls "$APPDATA/dsh-desktop/harness/profiles/web/node_modules/@local/dsh-history-log/" \
-   # 应能看到 client.js 与 locale/
+   # 应能看到 client.js、locale/ 与 i18n/
 node -e "const p=require('$APPDATA/dsh-desktop/harness/profiles/web/node_modules/@local/dsh-history-log/package.json'); \
          console.log(p.version, p.exports['./client'], p.dsh.client)"
 ```
@@ -362,8 +409,8 @@ plugin_manager install_bundle target="D:\\DSH\\dsh-history-log"
 
 改过源码后 `replace: true` 仍可能报 `already-installed`（本地包的安装身份是
 源目录，不是版本号）。此时先 `plugin_manager remove_bundle target="@local/dsh-history-log"`
-再安装；或者先把 `package.json` 的版本号加一（当前版本 **0.7.2**；0.1.0 → 0.2.0 →
-0.3.0 → 0.4.0 → 0.4.1 → 0.5.0 → 0.5.1 → 0.5.2 → 0.5.3 → 0.5.4 → 0.5.5 → 0.6.1 → 0.6.2 → 0.7.0 → 0.7.1 → 0.7.2 都是这样升的）。安装会把新版本
+再安装；或者先把 `package.json` 的版本号加一（当前版本 **0.8.0**；0.1.0 → 0.2.0 →
+0.3.0 → 0.4.0 → 0.4.1 → 0.5.0 → 0.5.1 → 0.5.2 → 0.5.3 → 0.5.4 → 0.5.5 → 0.6.1 → 0.6.2 → 0.7.0 → 0.7.1 → 0.7.2 → 0.8.0 都是这样升的）。安装会把新版本
 复制成新的 generation，`profiles/web/node_modules/@local/dsh-history-log` 随即指向它；
 **正在运行的进程仍用旧 generation，重启 DSH 后才加载新代码**。
 
@@ -387,7 +434,7 @@ plugin_manager install_bundle target="D:\\DSH\\dsh-history-log"
 旧块原样留在 surface 上。有输入但关闭开关或渲染为空时**不注入，但旧块照样退休清空**。判定顺序与白名单见下面
 「有新输入才注入（输入闸）」一节。
 
-一条注入消息的形状（提示词是固定英文，块正文与 `history_read` 共用渲染）：
+一条注入消息的形状（提示词随 `language`，上例为默认英文；块正文与 `history_read` 共用渲染）：
 
 ```
 HISTORY LOG (most recent entries first; older history via history_read / history_list).
@@ -408,7 +455,7 @@ This block is background context written by the history-log plugin for continuit
 | `source` | `{ kind: 'dsh-history-log', form: 'recall' }` |
 | `surfaceOp` | 宿主写死 `'append'`（这也是 UI 能显示它的原因） |
 | `sourceEventSeqs` | 新注入没有（不需要遮蔽任何节点） |
-| 提示词 | 固定英文两行（上例前两行），没有配置项 |
+| 提示词 | 随 `language` 的两行前言（上例为默认英文），没有配置项；同一语言下固定，prompt 缓存不会被打断 |
 
 退休事件由插件在 step 内写：
 
@@ -618,7 +665,7 @@ turn；被挡下的只有 5 个空输入 turn（其中 4 个实测就是「只�
 `maxChars`（默认 4000）是 `<historylogs>` 整段（含标签与截断提示）的上限，超出时按码点
 安全截断（不会切坏 emoji），并在末尾加
 `…（历史正文超过 N 字符，已截断；完整内容用 history_read 查看）`，闭合标签始终保留；
-固定英文提示词不计入这个预算。
+提示词（在 `<historylogs>` 之外）不计入这个预算。
 
 ### 边界行为
 
@@ -640,7 +687,7 @@ turn；被挡下的只有 5 个空输入 turn（其中 4 个实测就是「只�
 插件在宿主 `webServer` 上注册 `POST/GET /history-log/api`（`kind: 'exact'`），供设置面板
 读写配置：
 
-- `GET` → 200，返回当前生效配置文档（`historiesInjection` 嵌套对象 + `dir`/`timezone`/`timeFormat`/
+- `GET` → 200，返回当前生效配置文档（`historiesInjection` 嵌套对象 + `dir`/`language`/`timezone`/`timeFormat`/
   `maxChars`/`guard`/`readEntries`/`recentEntries`/`recentDays`/`listLimit`/
   `workspace`），同时多包一层 `{ ok: true, settings: … }` 方便客户端取用。`historiesInjection` 里只有
   `enabled`/`entries`/`days`/`maxChars` 四项；本版起不再返回 `worldbook`，也不返回旧键 `historys`。
@@ -720,6 +767,7 @@ Windows 上可能因 `EBUSY` / `EPERM` 留下 `.lock`，后续写入要空等 `L
 ```bash
 cd D:\\DSH\\dsh-history-log
 npm test                 # = node test/run-all.mjs：逐个跑 test/*.mjs 并汇总，任一失败退出 1
+node i18n/check.js       # zh / en 语言包键集必须一致（当前 162 键）
 node --check index.js
 node --check client.js
 
@@ -826,7 +874,7 @@ history_* 工具」，渲染成 `history_add 失败（ESUBAGENT）：…`，且�
 输入闸用例覆盖无输入 / `user` / `agent-teams` / `tool-jobs` / `dsh-mnemon`（上下文，不算输入）/
 内容相同（`unchanged-content`）六类，另有同 turn 内后到输入二次注入；**首轮有输入**时注入为
 `decision.messages` 末尾一条 `user` 消息
-（`source: { kind: 'dsh-history-log', form: 'recall' }`、固定英文提示词 + `<historylogs>`），
+（`source: { kind: 'dsh-history-log', form: 'recall' }`、该语言的两行前言（默认英文）+ `<historylogs>`），
 宿主以 `append` 落盘、`id` 原样保留、`mode` 变 `messages`、`admitted` 记录落盘 seq；
 **next() 已有消息不丢**（同一对象逐条保留、`startsRequestSeries` 保留、注入排在最后）；
 **同 turn 多 step** 只注入一次（`same-turn`，不退休本轮新块）；**turn 变化**：旧块在
@@ -897,7 +945,7 @@ history_* 工具」，渲染成 `history_add 失败（ESUBAGENT）：…`，且�
         # 最新位置、界面可见；上一份由 session/event 的 step/start 触发，在一个 microtask
         # 后写成空 developer/message（surfaceOp:replace 单节点）在同一个模型步骤内退休。
         # 开启时同一轮输入未变不重复注入，没有新输入既不注入也不退休；关闭开关或空渲染时
-        # （有输入时）只退休旧块、不清空日志。提示词是固定英文，没有 header/tail/side/order 可配。
+        # （有输入时）只退休旧块、不清空日志。提示词随 language（默认英文、同一语言下固定），没有 header/tail/side/order 可配。
         historiesInjection:
           enabled: true       # 默认开启；有新输入的轮次注入一份 <historylogs>（旧块退休）
           entries: 10         # 至少展示多少条（同时是尾截断上限）

@@ -67,7 +67,7 @@ async function boot(config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-search-'))
   roots.push(root)
   const host = fakeHost(root)
-  apply(host.ctx, config)
+  apply(host.ctx, { language: 'zh', ...config })
   return { root, ...host }
 }
 

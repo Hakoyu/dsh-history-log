@@ -14,6 +14,9 @@ import { join } from 'node:path'
 
 import { apply } from '../index.js'
 
+// 文案随 language 变化（默认 en）；本探针的断言写的是中文文案，因此显式钉住 zh。
+const applyZh = (ctx, config = {}) => apply(ctx, { language: 'zh', ...config })
+
 function fakeHost(root, options = {}) {
   const tools = new Map()
   /** 注册第二参（`{ when }`）按工具名留存：注册层断言与宿主可见性模拟都靠它。 */
@@ -242,7 +245,7 @@ function todayInShanghai() {
 
 const root = await mkdtemp(join(tmpdir(), 'history-log-'))
 const { ctx, tools, registrations, contexts, handlers } = fakeHost(root)
-apply(ctx, {})
+applyZh(ctx, {})
 
 for (const wanted of ['history_add', 'history_read', 'history_list', 'history_search', 'history_status']) {
   assert.ok(tools.has(wanted), `missing tool ${wanted}`)
@@ -293,7 +296,7 @@ console.log('when: 5 tools share one predicate; main visible / subagent hidden (
 {
   const openRoot = await mkdtemp(join(tmpdir(), 'history-log-when-open-'))
   const open = fakeHost(openRoot)
-  apply(open.ctx, { allowSubagents: true })
+  applyZh(open.ctx, { allowSubagents: true })
   const openWhen = open.registrations.get('history_add').when
   for (const name of ALL_TOOLS) {
     assert.equal(open.registrations.get(name).when, openWhen, `${name} 应共用同一个 when`)
@@ -304,7 +307,7 @@ console.log('when: 5 tools share one predicate; main visible / subagent hidden (
 
   const looseRoot = await mkdtemp(join(tmpdir(), 'history-log-when-loose-'))
   const loose = fakeHost(looseRoot)
-  apply(loose.ctx, { allowSubagents: 'true' })
+  applyZh(loose.ctx, { allowSubagents: 'true' })
   assert.equal(
     loose.registrations.get('history_add').when({ agent: childAgent }),
     false,
@@ -429,7 +432,7 @@ console.log('parallel: 22 条，全部单行')
 /* 13. writing keeps the whole line; maxChars only clips it when read */
 const otherRoot = await mkdtemp(join(tmpdir(), 'history-log-short-'))
 const short = fakeHost(otherRoot)
-apply(short.ctx, { maxChars: 10 })
+applyZh(short.ctx, { maxChars: 10 })
 value = await short.tools.get('history_add').execute({ text: '0123456789ABCDEF' }, exec)
 assert.equal(value.ok, true)
 assert.equal(value.line, `[${value.time}] 0123456789ABCDEF`, 'history_add 不得截断')
@@ -448,7 +451,7 @@ console.log('maxChars: 写全长、读时截断、full 取全文')
 {
   await mkdir(join(root, 'sub'))
   const subHost = fakeHost(root)
-  apply(subHost.ctx, { workspace: 'sub' })
+  applyZh(subHost.ctx, { workspace: 'sub' })
   value = await subHost.tools.get('history_add').execute({ text: '子目录' }, exec)
   assert.equal(value.ok, true, JSON.stringify(value))
   assert.equal(value.workspace, join(root, 'sub'))
@@ -471,7 +474,7 @@ console.log('maxChars: 写全长、读时截断、full 取全文')
 {
   const tzRoot = await mkdtemp(join(tmpdir(), 'history-log-tz-'))
   const tz = fakeHost(tzRoot)
-  apply(tz.ctx, { timezone: 'Mars/Olympus' })
+  applyZh(tz.ctx, { timezone: 'Mars/Olympus' })
   assert.equal(tz.tools.size, 5, 'plugin must still load')
   assert.equal(tz.warns.length, 1)
   assert.match(tz.warns[0], /时区无效/)
@@ -502,7 +505,7 @@ console.log('multi-record: two adds in one turn both written')
 
 /* 18. an absolute dir outside the workspace is refused */
 const escape = fakeHost(root)
-apply(escape.ctx, { dir: '/tmp/outside-log' })
+applyZh(escape.ctx, { dir: '/tmp/outside-log' })
 value = await escape.tools.get('history_add').execute({ text: '越界' }, exec)
 assert.equal(value.ok, false)
 assert.match(value.error.message, /必须在工作区内/)
@@ -510,7 +513,7 @@ console.log('containment:', value.error.message)
 
 /* 19. switches: historiesInjection.enabled:false still registers the listener (writing nothing), guard:false accepts a secret */
 const off = fakeHost(root)
-apply(off.ctx, { historiesInjection: { enabled: false }, guard: false })
+applyZh(off.ctx, { historiesInjection: { enabled: false }, guard: false })
 assert.deepEqual(off.handlers.map((item) => item.name), ['agent/pre-step', 'session/event'],
   '关闭注入也要挂 pre-step（只诊断，不写事件）+ session/event（退休旧块）')
 assert.equal(off.contexts.length, 0)
@@ -568,7 +571,7 @@ console.log('read(range errors): ok')
 /* 23. timeFormat is configurable; HH:mm drops seconds from a supplied clock */
 const fmtRoot = await mkdtemp(join(tmpdir(), 'history-log-format-'))
 const fmt = fakeHost(fmtRoot)
-apply(fmt.ctx, { timeFormat: 'HH:mm' })
+applyZh(fmt.ctx, { timeFormat: 'HH:mm' })
 value = await fmt.tools.get('history_add').execute({ text: '格式一', time: '8:05' }, exec)
 assert.equal(value.line, '[08:05] 格式一')
 value = await fmt.tools.get('history_add').execute({ text: '格式二', time: '8:05:30' }, exec)
@@ -578,7 +581,7 @@ assert.equal(value.entries, 2)
 for (const bad of ['HH:MM:SS:SS', 'HH']) {
   const fallbackRoot = await mkdtemp(join(tmpdir(), 'history-log-fmt-bad-'))
   const fallback = fakeHost(fallbackRoot)
-  apply(fallback.ctx, { timeFormat: bad })
+  applyZh(fallback.ctx, { timeFormat: bad })
   assert.equal(fallback.tools.size, 5, 'plugin must still load')
   assert.equal(fallback.warns.length, 1)
   assert.match(fallback.warns[0], /timeFormat 无效/)
@@ -610,7 +613,7 @@ function shift(date, days) {
 }
 const recentRoot = await mkdtemp(join(tmpdir(), 'history-log-recent-'))
 const recent = fakeHost(recentRoot)
-apply(recent.ctx, { recentEntries: 10 })
+applyZh(recent.ctx, { recentEntries: 10 })
 const d1 = shift(today, -3)
 const d2 = shift(today, -2)
 const d3 = shift(today, -1)
@@ -639,7 +642,7 @@ console.log('recent: 4 headings, empty today = 无, entries', value.entries)
 /* 26. the walk stops once at least recentEntries entries are collected */
 const stopRoot = await mkdtemp(join(tmpdir(), 'history-log-stop-'))
 const stop = fakeHost(stopRoot)
-apply(stop.ctx, { recentEntries: 10 })
+applyZh(stop.ctx, { recentEntries: 10 })
 for (const [date, time, text] of [
   [d2, '09:00', '前天一'], [d2, '10:00', '前天二'], [d2, '11:00', '前天三'],
   [d2, '12:00', '前四'], [d2, '13:00', '前五'],
@@ -666,7 +669,7 @@ console.log('explicit date: single-day shape kept')
 {
   const wsRoot = await mkdtemp(join(tmpdir(), 'history-log-ws-'))
   const missingHost = fakeHost(wsRoot)
-  apply(missingHost.ctx, { workspace: 'missing' })
+  applyZh(missingHost.ctx, { workspace: 'missing' })
   value = await missingHost.tools.get('history_add').execute({ text: '不该落盘' }, exec)
   assert.equal(value.ok, false)
   assert.equal(value.code, 'EWORKSPACE')
@@ -679,14 +682,14 @@ console.log('explicit date: single-day shape kept')
   }
   await writeFile(join(wsRoot, 'a-file'), 'x')
   const fileHost = fakeHost(wsRoot)
-  apply(fileHost.ctx, { workspace: 'a-file' })
+  applyZh(fileHost.ctx, { workspace: 'a-file' })
   const notDir = await fileHost.tools.get('history_status').execute({}, exec)
   assert.equal(notDir.ok, false)
   assert.equal(notDir.code, 'EWORKSPACE')
   assert.match(notDir.error.message, /不是目录/)
   await mkdir(join(wsRoot, 'real'))
   const realHost = fakeHost(wsRoot)
-  apply(realHost.ctx, { workspace: 'real' })
+  applyZh(realHost.ctx, { workspace: 'real' })
   value = await realHost.tools.get('history_add').execute({ text: '合法配置工作区' }, exec)
   assert.equal(value.ok, true, JSON.stringify(value))
   assert.equal(value.workspace, join(wsRoot, 'real'))
@@ -704,7 +707,7 @@ console.log('explicit date: single-day shape kept')
 {
   const bareRoot = await mkdtemp(join(tmpdir(), 'history-log-bare-'))
   const bare = fakeHost(bareRoot, { systemPrompt: false, on: false })
-  apply(bare.ctx, { historiesInjection: { enabled: true } })
+  applyZh(bare.ctx, { historiesInjection: { enabled: true } })
   assert.equal(bare.tools.size, 5)
   assert.equal(bare.contexts.length, 0, 'systemPrompt 一次都不该被碰')
   assert.equal(bare.handlers.length, 0, '宿主没有 ctx.on 时静默跳过注入')
@@ -718,7 +721,7 @@ console.log('explicit date: single-day shape kept')
 {
   const promptRoot = await mkdtemp(join(tmpdir(), 'history-log-prompt-'))
   const withPrompt = fakeHost(promptRoot, {})
-  apply(withPrompt.ctx, { historiesInjection: { enabled: true } })
+  applyZh(withPrompt.ctx, { historiesInjection: { enabled: true } })
   assert.equal(withPrompt.tools.size, 5)
   assert.equal(withPrompt.contexts.length, 0, '即使宿主提供 systemPrompt，也不再注册上下文')
   assert.deepEqual(withPrompt.handlers.map((item) => item.name), ['agent/pre-step', 'session/event'],
@@ -733,7 +736,7 @@ console.log('explicit date: single-day shape kept')
   let text = await injected(withPrompt.handlers, main)
   assert.match(text, /<historylogs>/, '主代理应收 <historylogs> 块')
   assert.match(text, /主代理应看到这条历史/)
-  assert.match(text, /^HISTORY LOG \(most recent entries first/, '文本以固定英文提示词开头')
+  assert.match(text, /^HISTORY LOG（最新条目在前/, '文本以固定提示词开头')
   // The message-decision path needs no system-head guard — the host writes its
   // protected prompt between step/start and decision.messages.
   assert.match(
@@ -761,7 +764,7 @@ console.log('explicit date: single-day shape kept')
 {
   const lateRoot = await mkdtemp(join(tmpdir(), 'history-log-late-'))
   const late = fakeHost(lateRoot, { systemPrompt: false, inject: 'defer' })
-  apply(late.ctx, {})
+  applyZh(late.ctx, {})
   assert.equal(late.tools.size, 5)
   assert.equal(late.contexts.length, 0)
   // 只有 webServer 是可选服务；它没就绪时路由挂起，工具与监听不受影响。
@@ -783,7 +786,7 @@ console.log('explicit date: single-day shape kept')
 {
   const oddRoot = await mkdtemp(join(tmpdir(), 'history-log-odd-inject-'))
   const odd = fakeHost(oddRoot, { systemPrompt: false, inject: 'throw' })
-  apply(odd.ctx, { historiesInjection: { enabled: true } })
+  applyZh(odd.ctx, { historiesInjection: { enabled: true } })
   assert.equal(odd.tools.size, 5)
   assert.equal(odd.contexts.length, 0)
   assert.equal(odd.handlers.filter((item) => item.name === 'agent/pre-step').length, 1,
@@ -797,7 +800,7 @@ console.log('explicit date: single-day shape kept')
 {
   const searchRoot = await mkdtemp(join(tmpdir(), 'history-log-search-'))
   const searchHost = fakeHost(searchRoot)
-  apply(searchHost.ctx, {})
+  applyZh(searchHost.ctx, {})
   assert.equal(searchHost.tools.size, 5)
   const searchDay = todayInShanghai()
   const searchFile = join(searchRoot, '.historylogs', `${searchDay}.md`)

@@ -132,7 +132,7 @@ const TOOLS = ['history_add', 'history_read', 'history_list', 'history_status', 
 async function boot(options = {}, config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-config-'))
   const host = fakeHost(root, options)
-  apply(host.ctx, config)
+  apply(host.ctx, { language: 'zh', ...config })
   return { root, ...host }
 }
 
@@ -218,7 +218,7 @@ function ok(label) {
   const goodHost = fakeHost(goodRoot)
   const good = join(goodRoot, 'good')
   await mkdir(good, { recursive: true })
-  apply(goodHost.ctx, { workspace: good })
+  apply(goodHost.ctx, { language: 'zh', workspace: good })
   const accepted = await call(goodHost.tools, 'history_add', { text: '工作区合法' })
   assert.equal(accepted.ok, true, JSON.stringify(accepted))
   assert.equal(accepted.workspace, good)

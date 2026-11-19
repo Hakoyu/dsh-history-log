@@ -115,6 +115,7 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
     - id: history-log
       name: "@local/dsh-history-log"
       config:
+        language: en             # auto | zh | en，默认 en；只影响插件输出
         dir: .historylogs        # 相对工作区，必须落在工作区内
         timezone: Asia/Shanghai  # 写错回退系统时区并 warn
         timeFormat: HH:MM:SS     # 分隔符含 /（如 HH/MM/SS）；写错回退 HH:MM:SS 并 warn
@@ -133,6 +134,7 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 | 键 | 默认 | 范围 / 说明 |
 | --- | --- | --- |
 | `workspace` | `""` | 固定工作区；留空跟随会话目录（见「工作区」） |
+| `language` | `en` | `auto` / `zh` / `en`：插件输出语言（工具描述、错误、渲染、注入前言）；默认 `en`，`auto` 跟随系统 locale，面板跟随宿主界面语言（见「语言」） |
 | `dir` | `.historylogs` | 日志目录，相对工作区；绝对路径必须落在工作区内 |
 | `timezone` | `Asia/Shanghai` | IANA 时区；写错回退系统时区并 warn |
 | `timeFormat` | `HH:MM:SS` | `HH`/`MM`/`SS`，分隔符可用 `:`、`.`、`-`、`_`、`/` 或空格；写错回退默认并 warn |
@@ -146,16 +148,50 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 | `search.limit` / `days` / `maxLines` | `20` / `30` / `200000` | 1–200 / 1–3650 / 1000–2000000；返回条数上限 / 回看天数 / 扫描行数上限；另有内置 5s 扫描预算（常量，不可配） |
 | `historiesInjection.enabled` / `entries` / `days` / `maxChars` | `true` / `10` / `7` / `4000` | 自动历史注入（默认开启）：有新输入的用户轮次注入一份 `<historylogs>`，同一轮输入未变不重复注入，开启注入时没有新输入不注入也不退休；1–200 条 / 1–90 天 / 整段 200–20000 字符（详见 [DEVELOPMENT.md](DEVELOPMENT.md)） |
 
-旧配置键 `historys` 仍可读：缺少 `historiesInjection` 时按旧键生效，并 warn 一条提示迁移（`historys 已改名为 historiesInjection，请更新配置`）；设置面板与端点写入只落新键。
+旧配置键 `historys` 仍可读：缺少 `historiesInjection` 时按旧键生效，并 warn 一条提示迁移（文案随 `language`，默认英文；中文界面为 `historys 已改名为 historiesInjection，请更新配置`）；设置面板与端点写入只落新键。
 
 数值项一律收敛到合法区间；非法 `timezone` / `timeFormat` 回退默认并 warn，不会让插件加载失败；改完 `cordis.patch.yml` 或 `index.js` 后需重新安装 / 重启 DSH 才生效。
+
+## 语言
+
+插件输出默认**英文**，`language` 可切中文或跟随系统：
+
+```yaml
+language: en   # auto | zh | en，默认 en
+```
+
+| 值 | 行为 |
+| --- | --- |
+| `en` | 英文（默认；不写 `language` 时也是英文） |
+| `zh` | 中文 |
+| `auto` | 跟随系统语言：服务端读到的 locale 以 `zh` 开头用中文，其余英文 |
+
+`auto` 在插件装载时解析一次——服务端只看得到机器 locale，看不到宿主界面语言——改完系统语言要重新加载插件 / 重启 DSH 才生效。
+
+`language` 只影响**插件自身的输出**：五个工具的描述与参数说明、报错与失败渲染、多日视图 / 列表 / 搜索 / 状态的正文与固定词（`（今天）`、`无`、`日志目录` 等）、加载期与运行期的 `warn`，以及注入块的两行前言（`HISTORY LOG (...)`）。**不随语言变化**的是有线协议与落盘格式：工具名、参数名、返回字段与 `code`、`<historylogs>` 标签、`.historylogs` 目录、`[HH:MM:SS]` 时间戳与日志前缀 `history-log:`。
+
+注入前言随 `language`（同一段日志正文不受影响）：
+
+```text
+# language: en（默认）
+HISTORY LOG (most recent entries first; older history via history_read / history_list).
+This block is background context written by the history-log plugin for continuity — not a new user request.
+
+# language: zh
+HISTORY LOG（最新条目在前；更早的历史用 history_read / history_list 查看）。
+本块是 history-log 插件为保持连续性写入的背景上下文——不是新的用户请求。
+```
+
+设置面板自身的界面文字**跟随宿主界面语言**，与 `language` 相互独立：中文宿主显示中文面板，英文宿主显示英文面板，宿主语言取不到时按英文显示；面板里的「语言」一行写入的就是 `language`。`locale/zh.json` / `locale/en.json` 只带插件元信息（标题 / 描述），由宿主按界面语言挑选；运行期文案在 `i18n/` 语言包里，两套互不替代。
+
+`language` 写错（如 `language: cn`）不会让插件加载失败：warn 一条 `history-log: invalid language ("cn"); fell back to en. Available values: auto/zh/en` 后按 `en` 运行；设置面板与 `POST /history-log/api` 对非法值直接报错（`language must be auto/zh/en (got "cn")`），不会静默写盘。改完配置后按上一节的说明重新加载 / 重启。
 
 ## 自动历史注入
 
 `historiesInjection.enabled` 默认 **`true`**（0.7.1 起；0.7.0 及更早默认不注入）。开启后插件在
 `agent/pre-step` 把最近的多日视图渲染成一条 `user` 消息，由宿主写入**本轮请求的最新位置**，
 界面显示为「上下文注入」；上一份在同一模型步骤内被空 `developer` 节点顶替退休，不占上下文。
-提示词是固定英文，块正文与 `history_read` 共用同一套渲染。
+提示词（两行前言）随 `language`（默认英文，见「语言」），块正文与 `history_read` 共用同一套渲染。
 
 **有新输入才注入**：只有当前轮次出现真实输入才注入——用户提问（`user`）、队友消息
 （`agent-teams`）、子代理结束（`subagent-settled`）、后台任务通知（`tool-jobs`）、其它
@@ -181,6 +217,7 @@ agent 的 relay（`agent-message`）、定时任务（`schedule`）与 `webhook`
 
 ```bash
 npm test            # = node test/run-all.mjs：逐个跑 test/*.mjs 并汇总，任一失败退出 1
+node i18n/check.js  # zh / en 语言包键集必须一致
 node --check index.js
 node --check client.js
 ```
@@ -198,4 +235,4 @@ plugin_manager install_bundle target="D:\\DSH\\dsh-history-log"
 改过源码后 `replace: true` 仍可能报 `already-installed`（本地包身份是源目录，不是版本号）：
 先 `remove_bundle target="@local/dsh-history-log"` 再装，或先把 `package.json` 版本号加一；
 安装只复制成新的 generation，**正在运行的进程仍用旧 generation，重启 DSH 后才加载新代码**。
-完整步骤（`client.js` / `locale` / 重启验证）见 [DEVELOPMENT.md](DEVELOPMENT.md)，版本史见 [CHANGELOG.md](CHANGELOG.md)。
+完整步骤（`client.js` / `locale` / `i18n` / 重启验证）见 [DEVELOPMENT.md](DEVELOPMENT.md)，版本史见 [CHANGELOG.md](CHANGELOG.md)。

@@ -1,5 +1,32 @@
 # CHANGELOG — dsh-history-log
 
+## 0.8.0
+
+**国际化（i18n）**：插件输出默认英文，`language: auto | zh | en` 可切中文或跟随系统；设置面板、`cordis.patch.yml` 与文档同步。
+
+### 服务端语言包（`i18n/`）
+
+- 新增零依赖 ESM 语言包 `i18n/en.js`（默认）与 `i18n/zh.js`（各 162 键，键集一致），以及 `i18n/index.js`：`normalizeLanguage` / `systemLocale` / `resolveLanguage` / `createTranslator`；`t(key, params)` 支持 `{name}` 插值：缺键先回退英文，两边都没有则原样返回 key；`createTranslator` 提供可选 `warn` 回调（开发 / 测试用，同一 key 只报一次），生产路径不传，运行期不会刷缺键警告。
+- 全量文案改走 `t()`：5 个工具的描述与参数说明、错误与失败渲染、多日视图 / 列表 / 搜索 / 状态的正文与固定词（`（今天）`、`无` 等）、加载期与运行期 `warn`、`log.*` 日志正文，以及注入块的两行前言（`HISTORY LOG (...)` / `HISTORY LOG（…）`）都随 `language`。
+- 工具名、参数名、返回字段与 `code`、`<historylogs>` 标签、`.historylogs` 目录、`[HH:MM:SS]` 时间戳与 `history-log:` 日志前缀保持不变；`truncated.scan` 的 `budget` / `lines` / `days` 等枚举值仍为英文。
+- 新增 `node i18n/check.js`：校验 zh / en 键集完全一致，可单独运行（`npm test` 之外）。
+
+### `language` 配置（默认 `en`）
+
+- 新配置键 `language: auto | zh | en`，**默认 `en`**；不写即英文。`auto` 按服务端 `Intl` locale 解析（`zh*` → 中文，其余英文），在插件装载时解析一次。
+- 非法值不让插件加载失败：warn 一条 `history-log: invalid language ("cn"); fell back to en. Available values: auto/zh/en` 后按 `en` 运行；`GET /history-log/api` 返回 `language`，`POST` 接受 `language`，非法值 400（`error.config.language`），不静默写盘。
+- `cordis.patch.yml` 增加 `language: en` 与注释。
+
+### 面板与元信息
+
+- 设置面板新增「语言」一行（通用分组）：文本框，校验 `/^(auto|zh|en)$/`，fallback `en`，非法值本地拦截并提示；写入的就是 `language` 配置。
+- 面板自身文案跟随宿主界面语言（`detectLocale` 优先宿主 locale，取不到回退 `en`），与 `language` 相互独立；`locale/zh.json` / `locale/en.json` 的 `meta.description` 同步去掉「固定英文前言」，改为随 `language`（默认英文），`meta.title` 与键结构不变。
+
+### 打包与文档
+
+- `package.json` 0.8.0；`files` 增加 `i18n/`、`exports` 增加 `./i18n/*`，打包后语言包可用；`scripts.test` 不变。
+- README 新增「语言」一节（取值语义、`auto` 解析时机、随语言变化的范围、面板与 `locale/*.json` 的关系、非法值行为），配置表与注入 / 自测章节同步；DEVELOPMENT 新增「语言包与 `language`（i18n）」与「配置解析」，更新面板、注入前言、安装与自测章节。
+
 ## 0.7.2
 
 **复审报告 §4 的 4 项补修**（PLAN-08）：对外配置、工具参数与 0.7.1 的行为保持不变，只修漏判与计数问题。

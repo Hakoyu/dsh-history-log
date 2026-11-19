@@ -41,6 +41,7 @@ const routes = []
 const warnings = []
 const services = {}
 let profileConfig = {
+  language: 'zh',
   historiesInjection: { enabled: false, entries: 10, days: 7, maxChars: 4000 },
   dir: '.historylogs',
   timezone: 'Asia/Shanghai',
@@ -83,7 +84,7 @@ const ctx = {
     return () => {}
   },
 }
-plugin.apply(ctx, {})
+plugin.apply(ctx, { language: 'zh' })
 check('plugin registered one config route', routes.length === 1 && routes[0].path === '/history-log/api', String(routes[0]?.path))
 const handler = routes[0]?.handler
 

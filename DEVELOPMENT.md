@@ -217,32 +217,45 @@ search:
 
 `timezone` 与 `timeFormat` 是唯一的两个「配置写错会让工具不可用」的项，现在都不再致命：
 非法值回退默认并 warn 一条，插件继续加载（详见上面「时间格式」一节）。其余数值项
-（`maxChars`、`readEntries` 等）一律走 `clampInt` 收敛到合法区间。`language` 同理：
-非法值 warn 一条后按 `en` 运行，不会让插件加载失败（详见下一节）。
+（`maxChars`、`readEntries` 等）一律走 `clampInt` 收敛到合法区间。输出语言已经没有配置项：
+旧 `language` 键被静默忽略，语言来自宿主设置（详见下一节）。
 
-## 语言包与 `language`（i18n）
+## 语言包与宿主语言跟随（i18n）
 
 运行期文案在 `i18n/`——**不是** `locale/*.json`：后者是宿主插件元信息（标题 / 描述），
-由宿主按界面语言挑选，和插件输出无关。
+由宿主按界面语言挑选，和插件输出无关。自 0.10.0 起插件没有 `language` 配置项，
+服务端输出与设置面板都跟随 DSH 的界面语言设置。
 
 ```
 i18n/
-  index.js   # 语言选择 + t() + 键集检查
-  zh.js      # 中文包（162 键）
-  en.js      # 英文包（162 键，默认）
+  index.js   # 宿主语言解析 + t() + 键集检查
+  zh.js      # 中文包（160 键）
+  en.js      # 英文包（160 键，回退包）
   check.js   # node i18n/check.js：zh 与 en 的键集必须完全一致
 ```
 
-- `i18n/index.js` 导出 `LANGUAGES`（`auto` / `zh` / `en`）、`DEFAULT_LANGUAGE = 'en'`、
-  `normalizeLanguage()`（去空白 + 小写；`undefined` 视为默认值，其它非法值返回 `null`）、
-  `systemLocale()`（`Intl.DateTimeFormat().resolvedOptions().locale`，取不到返回空串）、
-  `resolveLanguage()`（`auto` 时 locale 以 `zh` 开头为 `zh`，否则 `en`；`zh` / `en` 直接采用）、
-  `createTranslator(language, { warn, locale })`（两个选项都可选，`warn` 仅供开发 / 测试），
-  以及给检查脚本用的 `missingKeys()` / `assertBundleKeys()`。
+- `i18n/index.js` 导出：
+  - `languageFromTag(value)`：trim + 小写；`zh` / `zh-*` → `zh`，其它非空字符串一律 `en`
+    （插件只带 zh / en 两包，ja / es / fr / de / ru / pt 等按 en）；非字符串/空串 → `null`。
+  - `systemLocale()`：`Intl.DateTimeFormat().resolvedOptions().locale`，取不到返回空串。
+  - `resolveHostLanguage(ctx)`：宿主语言解析，优先级为
+    ① `ctx.get('settings')?.describe({ redactSecrets: true })` 中 `ns === 'locale'` 行的
+    `value.preference`；② `ctx.get('configEditor')?.entries()` 中 `options.id === 'locale'`
+    或 `options.name === '@deepseek-ai/dsh-client-locale'` 行的 `options.config.preference`；
+    ③ `systemLocale()`（`zh*` → zh，其余 → en，取不到 → en）。每一级都可选且包在
+    try/catch 里，缺失/非法偏好/读取异常静默落到下一级，绝不 throw、绝不 warn；
+    偏好是有效非 zh 字符串（如 `ja`）时直接按 `en`，不再往下回退。
+  - `createTranslator(language, { warn })`（`language` 为解析后的 `zh`/`en` 或任意标签，
+    经 `languageFromTag` 选包；`warn` 仅供开发 / 测试），以及给检查脚本用的
+    `missingKeys()` / `assertBundleKeys()`。
+  - 不再有 `LANGUAGES` / `DEFAULT_LANGUAGE` / `normalizeLanguage` / `resolveLanguage`，
+    也删除了 `warn.language` 与 `error.config.language` 两个语言专用键（162 → 160）。
+  - 不读取 `$DSH_HOME/desktop-locale.json`（桌面壳私有恢复文件，不是公开 API）；
+    settings / configEditor 都是可选服务，只经 `ctx.get` 尝试，不加入 `inject` 强依赖。
 - `t(key, params)` 用 `{name}` 占位符插值：占位符名必须是字母/下划线开头，`params` 里没有的
   占位符**原样保留**，所以 `historiesInjection.{enabled,maxChars}` 这类字面量不会被破坏。
 - **缺键回退**：先在所选语言包里找，找不到退到 `en`；两边都没有就原样返回 key。
-  `createTranslator(language, { warn, locale })` 支持可选的 `warn` 回调（开发 / 测试用，同一个
+  `createTranslator(language, { warn })` 支持可选的 `warn` 回调（开发 / 测试用，同一个
   缺失的 key 只报一次）；生产路径 `readConfig` 调用的是 `createTranslator(locale)`、**没有传
   `warn`**，所以运行期不会因为缺键刷警告。`zh` 与 `en` 的键集由 `node i18n/check.js` 强制一致。
 - 键按用途分组：`tool.*`（5 个工具的描述与参数说明）、`error.*`（含 `error.config.*` 与
@@ -252,18 +265,37 @@ i18n/
   `[HH:MM:SS]` 时间戳与日志前缀 `history-log:`；`truncated.scan` 的 `budget` / `lines` / `days`
   这类枚举值也保持英文（只有说明文案翻译）。
 
-### 配置解析
+### 配置解析与旧键兼容
 
-- `readConfig` **先**解 `language`（`normalizeLanguage` → 缺省 `en`；非法值记入
-  `settings.warnings` 并按 `en` 运行），再建 translator——之后所有 warn（`warn.language`、
-  时区 / 时间格式回退、数值 clamp 等）都已经用选定语言，不会出现「先中文后英文」的混排。
-- `settings` 里同时保留 `language`（面板读写的配置值，`auto` 原样保留）与 `locale`
-  （真正使用的语言包 `zh` / `en`），`t` 绑定到 `locale`。`auto` 只在插件装载时解析一次。
-- `GET /history-log/api` 的配置文档带 `language`；`POST` 走 `readConfigPatch`，非法值抛
-  `error.config.language` → 400 + 原因文案（随当前 `language`），**不像读配置那样静默回退**：
-  面板写入必须让用户看到原因。
-- 面板（`client.js`）的「语言」行同口径校验 `/^(auto|zh|en)$/`、fallback `en`；面板自身文案
-  跟随宿主界面语言（`detectLocale` 取宿主 locale，取不到回退 `en`），与 `language` 相互独立。
+- `apply(ctx, config)` 调 `readConfig(config, ctx)`：**先**用 `resolveHostLanguage(ctx)` 解析宿主语言
+  并建 translator，再收集 warn——之后所有 warn（时区 / 时间格式回退、数值 clamp、注入相关 warn）
+  都已经用选定语言，不会出现「先中文后英文」的混排。
+- `settings` 里保留 `locale`（真正使用的语言包 `zh` / `en`，只读诊断）与可变引用 `t`；
+  `language` 不再来自 config、不再出现在 `settings` 与配置文档里。`readConfig` 完全忽略旧
+  `config.language`（不警告、不影响输出）。
+- `GET /history-log/api` 的配置文档不再包含 `language`；`POST` 走 `readConfigPatch`，旧的
+  `language` 字段按未知顶层键忽略（不校验、不报错、不写盘）；`editor.edit` 写入任意配置时
+  `delete next.language`（与清理旧 `historys` 同理），下次面板保存时从 profile 清掉旧键。
+- 面板（`client.js`）删除 `language` 字段、`LanguageRow` / `segmentStep` / `SEGMENT_*` 与
+  `.hl-seg*` 样式；面板自身文案继续跟随宿主界面语言（`detectLocale` 取宿主 locale，取不到
+  回退 `en`），宿主语言取不到时不报错。
+
+### 热更新（跟随宿主语言切换）
+
+- `apply` 在工具与注入监听之后用 `ctx.effect` 注册两个轻量监听：
+  `ctx.on('settings/document-updated', ns => { if (ns === 'locale') refreshLanguage() })` 与
+  `ctx.on('app-boot/config-reload', () => refreshLanguage())`（后者是兜底：profile patch
+  reconcile 后即使 settings 事件顺序异常也能生效）。两者都只重读偏好，语言不变直接 no-op。
+- `refreshLanguage()` 重新 `resolveHostLanguage(ctx)`；变化时：① 更新 `settings.locale` 与
+  `settings.t`（所有运行期 `settings.t` 使用点——错误 / 警告 / 注入前言 / 渲染 / 配置端点——
+  立即跟随；`configHandler` 每个请求开始才读 `settings.t`，不跨请求缓存）；② 先 dispose 当前
+  5 个工具注册，再按 `buildTools()` 以新 `t` 重新构造定义并 `ctx.tools.register`（保持原注册
+  顺序、参数结构、同一个 `when` 闭包与 `guarded.execute` 的 ESUBAGENT 守卫）。
+- 生命周期：工具注册整体由一个 `ctx.effect(() => { registerTools(); return disposeTools })` 拥有，
+  语言监听由另一个 `ctx.effect` 拥有；插件卸载时统一清理当前工具注册与两个监听，
+  `disposeTools` 用 splice 清空列表，不会重复释放。
+- 不依赖 `loader/volatile-update`（只发给 locale 插件自己的 fiber）和客户端 `locale/change`
+  （服务端不可见）。
 
 ## 子代理访问（`allowSubagents`）
 
@@ -291,7 +323,7 @@ allowSubagents: false   # 默认；只有严格的 true 才放行子代理
   （后台 / 调度代理没有 session header，读 `options.subagentDepth`）；深度读不出来时
   按 `Infinity` 处理，即**拒绝**（fail-closed）。
 - 归一化只认严格的 `true`：配置写成字符串 `"true"`（或 `1`、`yes`）仍按禁用处理，
-  写坏了也倒向安全的一侧；设置面板「流水读取」组里有「允许子代理使用」开关（默认关闭），
+  写坏了也倒向安全的一侧；设置面板「安全与访问」组里有「允许子代理使用」开关（默认关闭），
   写入通道要求布尔值，非布尔直接 400 且不写。
 - 改这一项后：在设置面板里切换即时写入 profile 的 `cordis.patch.yml` 并重挂插件生效（实测无需重启）；直接手改 `cordis.patch.yml` 则需重启 DSH。
 
@@ -306,14 +338,13 @@ agent-presets 20，第三方取 40 排在它们后面）。
 
 | 分组 | 项 | 说明 |
 | --- | --- | --- |
-| 通用 | `language` | 插件输出语言（`auto` / `zh` / `en`，默认 `en`）：只影响工具描述、错误、渲染与注入前言；本面板文案跟随宿主界面语言 |
 | 自动历史注入 | `historiesInjection.enabled` | **默认开启**（0.7.1 起）：有新输入的轮次把 `<historylogs>…</historylogs>` 注入到**本轮请求的最新位置**（宿主 append 落盘，界面可见），上一份在同一模型步骤内以空 `developer` 节点退休；开启注入时，同一轮输入未变不重复注入、没有新输入时既不注入也不退休；关闭后（有输入时）只退休旧块、不注入 |
 | | `historiesInjection.entries` / `historiesInjection.days` | 至少展示多少条（1–200）/ 最多回看多少天（1–90） |
 | | `historiesInjection.maxChars` | 整段字符上限（200–20000） |
-| 记录 | `timeFormat` / `timezone` | 时间格式（`HH`/`MM`/`SS`，分隔符含 `/`）与 IANA 时区 |
+| 流水读取 | `maxChars` | 读取时每条显示的字数上限（1–4000，默认 100）；写入不截断 |
 | | `dir` | 相对工作区的日志目录 |
-| | `maxChars` | 读取时每条显示的字数上限（1–4000，默认 100）；写入不截断 |
-| 规则 | `guard` | 拒绝疑似密码与隐私的摘要 |
+| | `timeFormat` / `timezone` | 时间格式（`HH`/`MM`/`SS`，分隔符含 `/`）与 IANA 时区 |
+| 安全与访问 | `guard` | 拒绝疑似密码与隐私的摘要 |
 | | `allowSubagents` | 允许子代理使用本插件（默认关闭）：关闭时子代理**看不到** 5 个工具（schema 与描述都不下发，调用即 `unknown tool`），`ESUBAGENT` 仅作兜底；主代理不受影响 |
 | 搜索 | `search.limit` / `search.days` | 单次返回条数上限（1–200）/ 默认回看天数（1–3650） |
 | | `search.maxLines` | 单次扫描行数上限（1000–2000000）；另内置 5s 扫描预算（常量） |
@@ -329,6 +360,21 @@ agent-presets 20，第三方取 40 排在它们后面）。
 - 浏览器侧代码在 `client.js`（`window.__ModuleLoader__.load({ id, factory(require) })`，
   只 `require('react')` 与 `@deepseek-ai/dsh-client-ui-primitives`，无构建产物、无额外依赖），
   通过 `exports.apply(ctx)` 在 `ctx.slots.inject('settings.section', …)` 里注册分区。
+- 页面视觉对齐参考插件 `@copylee/dsh-computer-use`：`.hl-section` 880px 单列、21px 标题、
+  副标题 secondary 色；字段按 4 个分组渲染为 `section.hl-card`（自动历史注入 / 流水读取 /
+  安全与访问 / 搜索，卡片头是 `h3.hl-cardTitle`）；0.10.0 起删除 `language` 字段与空掉的
+  「通用」分组（`language` 的分段控件、键盘函数与 `.hl-seg*` 样式一并删除），共 13 个字段。
+  布尔行用 ToggleRow 式两端对齐
+  + 宿主 `primitives.Switch`，文本/数字行两列网格、hover 高亮、无行分隔线。文本/数字输入仍是宿主 `primitives.Input`（其 `className` 落在外层
+  span 上，`.hl-input` 给外框、`.hl-input input` 覆盖内层字号），`.hl-invalid`/`aria-invalid`
+  校验逻辑与 NumberRow 文本同步不变。
+- 侧栏导航图标是 DOM 注入式（宿主 `settings.section` 只接受 id/order/label，没有 icon 字段）：
+  `installNavIcon()` 扫描 `[role="dialog"] nav button`，给文本为 `历史日志` 或 `History Log`
+  的按钮打 `data-dsh-history-log-settings-nav`，由同一份插件样式里的 `mask`/`-webkit-mask`
+  规则画 16×16 Lucide `history` 图标（内联 SVG data URI，`background:currentColor` 跟随
+  hover/active 颜色）并隐藏原首个子节点；`MutationObserver(document.body, { childList, subtree,
+  characterData })` + `requestAnimationFrame` 节流，`ctx.effect` 清理 observer 与属性，
+  无 `document` 环境安全跳过。样式仍只有 `<style data-plugin-css>` 一个标签。
 - 读配置优先走宿主的设置表单服务（`ctx.configForms`，命名空间依次试
   `@local/dsh-history-log` / `dsh-history-log` / `history-log`）；该服务没有为这个插件
   准备 schema 时，退回插件自己的 `GET/POST /history-log/api`（见下节）。面板底部会写明
@@ -344,9 +390,10 @@ agent-presets 20，第三方取 40 排在它们后面）。
 - 文案以中文原文作 key：面板正文的中英字典在 `client.js` 里（注册到 `settings.historyLog`
   命名空间），`locale/zh.json` / `locale/en.json` 只带插件的元信息（标题/描述）。没有 locale
   服务的宿主上自动退化为现场判断语言（取不到按 `en` 显示），不报错。服务端运行期文案
-  （工具描述、错误、渲染、注入前言）不在这里，见「语言包与 `language`（i18n）」。
-- 样式只用主题变量（`--dsw-alias-*`、`--dsw-radius-*`），没有写死颜色，深色/浅色主题
-  跟随宿主。
+  （工具描述、错误、渲染、注入前言）不在这里，见「语言包与宿主语言跟随（i18n）」。
+- 样式只用宿主主题变量（`--dsw-alias-*`、`--dsw-radius-*`），没有写死颜色、不引入参考插件
+  私有的 `--dshcu-accent`，深色/浅色主题跟随宿主；所有类名保持 `hl-` 前缀并都在同一份 CSS
+  里有声明。
 - 老宿主（不认 `dsh.client` 的版本）只是不加载 `client.js`，主进程侧五个工具与
   `<historylogs>` 注入照常工作。
 
@@ -409,8 +456,8 @@ plugin_manager install_bundle target="D:\\DSH\\dsh-history-log"
 
 改过源码后 `replace: true` 仍可能报 `already-installed`（本地包的安装身份是
 源目录，不是版本号）。此时先 `plugin_manager remove_bundle target="@local/dsh-history-log"`
-再安装；或者先把 `package.json` 的版本号加一（当前版本 **0.8.0**；0.1.0 → 0.2.0 →
-0.3.0 → 0.4.0 → 0.4.1 → 0.5.0 → 0.5.1 → 0.5.2 → 0.5.3 → 0.5.4 → 0.5.5 → 0.6.1 → 0.6.2 → 0.7.0 → 0.7.1 → 0.7.2 → 0.8.0 都是这样升的）。安装会把新版本
+再安装；或者先把 `package.json` 的版本号加一（当前版本 **0.10.0**；0.1.0 → 0.2.0 →
+0.3.0 → 0.4.0 → 0.4.1 → 0.5.0 → 0.5.1 → 0.5.2 → 0.5.3 → 0.5.4 → 0.5.5 → 0.6.1 → 0.6.2 → 0.7.0 → 0.7.1 → 0.7.2 → 0.8.0 → 0.8.1 → 0.9.0 → 0.10.0 都是这样升的）。安装会把新版本
 复制成新的 generation，`profiles/web/node_modules/@local/dsh-history-log` 随即指向它；
 **正在运行的进程仍用旧 generation，重启 DSH 后才加载新代码**。
 
@@ -434,7 +481,7 @@ plugin_manager install_bundle target="D:\\DSH\\dsh-history-log"
 旧块原样留在 surface 上。有输入但关闭开关或渲染为空时**不注入，但旧块照样退休清空**。判定顺序与白名单见下面
 「有新输入才注入（输入闸）」一节。
 
-一条注入消息的形状（提示词随 `language`，上例为默认英文；块正文与 `history_read` 共用渲染）：
+一条注入消息的形状（提示词随宿主界面语言，上例为英文宿主；块正文与 `history_read` 共用渲染）：
 
 ```
 HISTORY LOG (most recent entries first; older history via history_read / history_list).
@@ -455,7 +502,7 @@ This block is background context written by the history-log plugin for continuit
 | `source` | `{ kind: 'dsh-history-log', form: 'recall' }` |
 | `surfaceOp` | 宿主写死 `'append'`（这也是 UI 能显示它的原因） |
 | `sourceEventSeqs` | 新注入没有（不需要遮蔽任何节点） |
-| 提示词 | 随 `language` 的两行前言（上例为默认英文），没有配置项；同一语言下固定，prompt 缓存不会被打断 |
+| 提示词 | 随宿主界面语言的两行前言（上例为英文），没有配置项；同一语言下固定，prompt 缓存不会被打断；切换宿主语言后由热更新替换 translator |
 
 退休事件由插件在 step 内写：
 
@@ -583,7 +630,6 @@ append `user/message`（`dsh-agent-loop/src/agent.ts`），所以闸门的主依
 | --- | --- | --- |
 | `user` | 人类提问（`user-rpc` 也落在这里） | 663 |
 | `agent-teams` | 队友消息（第三方插件 kind，只在真实日志里可见） | 812 |
-| `subagent-settled` | 子代理结束 | 116 |
 | `tool-jobs` | 后台任务通知 | 158 |
 | `agent-message` | 其它 agent 的 relay | 28 |
 | `schedule` | 定时任务触发 | 0（本机样本） |
@@ -592,8 +638,13 @@ append `user/message`（`dsh-agent-loop/src/agent.ts`），所以闸门的主依
 白名单**外**的一律不算输入：`time-context`、`dsh-mnemon`（不是 `mnemon`；那是 mnemon 插件
 写入的 recall 记忆快照）、`runtime-context`、`agent-instructions`、`skill-catalog`、
 `ptc-mode`、`spine-checkpoint`、`dsh-rewind`、`model-selection`、`compact-checkpoint`、
-`goal`、`retry`，以及本插件自己的 `dsh-history-log`。白名单覆盖 1228/1233 = 99.6% 的
-turn；被挡下的只有 5 个空输入 turn（其中 4 个实测就是「只有本插件注入 + time-context」）。
+`goal`、`retry`，以及本插件自己的 `dsh-history-log` 和 `subagent-settled`。
+`subagent-settled`（后台/子代理结算通知）自 **0.8.1** 移出白名单：AgentTeams 成员结束时，
+宿主先发 `agent-teams` 消息，随后后台子代理结算又发一条 `subagent-settled` 通知；后者只
+开启模型 step，不应触发历史日志注入。仅含该通知的 turn 按 `no-new-input` 处理：不注入、
+不退休旧块、`inputVersion` 不推进；同轮若还有 `agent-teams` 等白名单输入，仍由它触发一次
+注入。0.7.1 实测时白名单覆盖 1228/1233 = 99.6% 的 turn（当时含 `subagent-settled`）；
+被挡下的只有 5 个空输入 turn（其中 4 个实测就是「只有本插件注入 + time-context」）。
 
 - **事件结构**：`user/message` 的 `event.data` 就是消息本体，`source.kind` 只能从
   `event.data?.source?.kind` 读——事件信封上没有 `source`（本机 125 会话 1764 条真实
@@ -687,13 +738,14 @@ turn；被挡下的只有 5 个空输入 turn（其中 4 个实测就是「只�
 插件在宿主 `webServer` 上注册 `POST/GET /history-log/api`（`kind: 'exact'`），供设置面板
 读写配置：
 
-- `GET` → 200，返回当前生效配置文档（`historiesInjection` 嵌套对象 + `dir`/`language`/`timezone`/`timeFormat`/
+- `GET` → 200，返回当前生效配置文档（`historiesInjection` 嵌套对象 + `dir`/`timezone`/`timeFormat`/
   `maxChars`/`guard`/`readEntries`/`recentEntries`/`recentDays`/`listLimit`/
   `workspace`），同时多包一层 `{ ok: true, settings: … }` 方便客户端取用。`historiesInjection` 里只有
-  `enabled`/`entries`/`days`/`maxChars` 四项；本版起不再返回 `worldbook`，也不返回旧键 `historys`。
+  `enabled`/`entries`/`days`/`maxChars` 四项；0.10.0 起不再返回 `language`（也不返回 `worldbook`、旧键 `historys`）。
 - `POST` 完整文档 → 按顶层键浅合并（`historiesInjection` 对象按键合并）写入 profile patch，
   200 返回写后文档；也接受旧键 `historys`（按四键校验后映射为新键写入，不写旧键），写新键时
-  同步 `delete` profile 里残留的旧键 `historys`（保存后旧键消失）；非法值
+  同步 `delete` profile 里残留的旧键 `historys`（保存后旧键消失）；保存任意设置时同步
+  `delete` 旧 `language` 键（旧客户端 POST 带 `language` 按未知顶层键忽略，不校验、不写盘）；非法值
   400 + `{ ok: false, error: "中文原因" }`；已删除的 `side`/`order`/`header`/`tail` 一律
   400「未知配置项」；宿主没提供
   `configEditor` 服务时 501；被 home patch 覆盖等写盘冲突 409；请求体按 UTF-8 **字节**累计，
@@ -767,7 +819,7 @@ Windows 上可能因 `EBUSY` / `EPERM` 留下 `.lock`，后续写入要空等 `L
 ```bash
 cd D:\\DSH\\dsh-history-log
 npm test                 # = node test/run-all.mjs：逐个跑 test/*.mjs 并汇总，任一失败退出 1
-node i18n/check.js       # zh / en 语言包键集必须一致（当前 162 键）
+node i18n/check.js       # zh / en 语言包键集必须一致（当前 160 键）
 node --check index.js
 node --check client.js
 
@@ -785,16 +837,35 @@ node test/probe-review-fixes.mjs
 > 没有 React 时三项打印 `SKIP <探针名>: react/react-dom unavailable (…reason…)` 并以 exit 0 结束，不会伪报通过。
 > 宿主模块路径由 `test/support/app-modules.mjs` 用 `process.env.LOCALAPPDATA` 拼接，不再硬编码本机用户目录；`DSH_APP_NODE_MODULES` 仍可覆盖优先路径。
 
-`test/probe-client.mjs`（67 条）离线验 `client.js`：按 Web 端的方式
+`test/probe-i18n.mjs`（6 组）验宿主语言跟随与语言包：zh / en 键集一致（160 键）且删除了两个语言专用键；
+`languageFromTag` 与 `resolveHostLanguage` 的优先级（settings.describe → configEditor → 系统 locale）、
+非法/缺失/抛错静默回退、非 zh 标签按 en、`zh-CN` 按 zh；宿主 preference 为 en / zh 时工具描述、参数、
+错误、渲染、注入前言与配置文档（无 `language`）；旧 `config.language` 被忽略、GET 无 `language`、
+POST 带 `language` 被忽略并保存、保存清理 profile 旧键；热更新（`settings/document-updated('locale')` /
+`app-boot/config-reload` 触发 translator 与 5 工具重注册、顺序与 `when` / ESUBAGENT 保持、同值 no-op、
+插件 dispose 清理监听与工具注册）。测试夹具通过 `test/support/locale.mjs` 给 fake ctx 注入
+`settings.describe()` 的 locale row。
+
+`test/probe-client.mjs`（111 条）离线验 `client.js`：按 Web 端的方式
 （`window.__ModuleLoader__.load`）加载 bundle，再用 `react-dom/server` 真的渲染一遍设置
 分区——分区 seat 的字段（`name`/`id`/`order`/`label`）、中英文字典齐不齐、字段 key 是否
 都有译文、`diffOps` 生成的写入路径、`validateDraft` 的范围、首帧是否直接 `ready`、
 HTTP 传输的成功/400/非 JSON/网络错误/空 body 回读、错误条模型都在里面；0.7.1 另加保存
-竞态回填、`NumberRow` 恢复默认同步、前端时区与时间格式校验。React 从 Host 的
+竞态回填、`NumberRow` 恢复默认同步、前端时区与时间格式校验；0.9.0 另加分组标签、
+每组的 `hl-card`/`hl-cardHeader`/`h3.hl-cardTitle` 结构、布尔行 ToggleRow、CSS 无 `--dshcu-accent`/硬编码颜色
+且变量全为 `--dsw-*`、单一样式标签；0.10.0 改为 4 个分组 / 13 个字段，断言无 `language`
+字段、无 `radiogroup` / `.hl-seg*` 样式与语言相关 TEXT 键，并保留 `detectLocale` / `makeTranslator`
+的宿主语言跟随测试。React 从 Host 的
 `app/node_modules` 或仓库根的 `.tools/react-harness` 取（`DSH_APP_NODE_MODULES` 可指定优先路径），
 不需要跑 DSH；`@deepseek-ai/dsh-client-ui-primitives` 用测试内的桩件。
 
-`test/probe-client-api.mjs`（34 条）是客户端↔服务端的契约测试：用真实 `index.js` 的
+`test/probe-nav-icon.mjs`（19 条）用假 `document` / `MutationObserver` / `requestAnimationFrame`
+（不依赖 React）验侧栏导航图标：`历史日志` / `History Log` 两个 label 打标、其它 label 不误标、
+不额外注入 style、observer 监听 `document.body` 且含 `childList/subtree/characterData`、
+连续变更合并到一帧 rAF、改名/新增后重扫、`apply` 经 `ctx.effect` 注册并在清理时断开
+observer 与移除属性、无 `document` 或无 `MutationObserver` 时安全跳过。
+
+`test/probe-client-api.mjs`（39 条）是客户端↔服务端的契约测试：用真实 `index.js` 的
 `apply` 配一个假的 `webServer` + `configEditor` 拿到真正的 `/history-log/api` handler，
 再把 `client.js` 的 `fetch` 指向它——GET 文档能被全部字段解析（`historiesInjection` 四键）、POST 只触发一次
 `edit` 且保留没碰的键、非法 `days`/`entries`/`timezone`/`timeFormat` 的中文原因能原样冒到界面上、
@@ -867,14 +938,16 @@ history_* 工具」，渲染成 `history_add 失败（ESUBAGENT）：…`，且�
 计数、同 id 重建 Session 按对象身份重新注入；`node --expose-gc test/probe-historys.mjs`
 时用 WeakRef 实测 WeakMap 不阻止会话回收、回收后计数下降）。
 
-`test/probe-session-inject.mjs`（0.7.0 基线 23 条，0.7.1 扩到 ≥29 条）守**注入与退休**本身
+`test/probe-session-inject.mjs`（0.7.0 基线 23 条，0.7.1 扩到 ≥29 条，0.8.1 新增 2 条）守**注入与退休**本身
 （`runStep` 复刻宿主 `turn/start → step/start → decision.messages → step/end → turn/end`，
 并在宿主会 await 的位置刷微任务）：两个监听（`agent/pre-step` + `session/event`，都 `global`），
 无 `llm/stream`；默认开启，**没有新输入**时 `no-new-input` 不注入、不退休、不写 developer；
 输入闸用例覆盖无输入 / `user` / `agent-teams` / `tool-jobs` / `dsh-mnemon`（上下文，不算输入）/
+`subagent-settled`（0.8.1 移出白名单：仅结算通知不注入、不退休、版本不推进；同轮含
+`agent-teams` 仍注入一次）/
 内容相同（`unchanged-content`）六类，另有同 turn 内后到输入二次注入；**首轮有输入**时注入为
 `decision.messages` 末尾一条 `user` 消息
-（`source: { kind: 'dsh-history-log', form: 'recall' }`、该语言的两行前言（默认英文）+ `<historylogs>`），
+（`source: { kind: 'dsh-history-log', form: 'recall' }`、宿主语言的两行前言（探针夹具为 zh）+ `<historylogs>`），
 宿主以 `append` 落盘、`id` 原样保留、`mode` 变 `messages`、`admitted` 记录落盘 seq；
 **next() 已有消息不丢**（同一对象逐条保留、`startsRequestSeries` 保留、注入排在最后）；
 **同 turn 多 step** 只注入一次（`same-turn`，不退休本轮新块）；**turn 变化**：旧块在
@@ -945,7 +1018,7 @@ history_* 工具」，渲染成 `history_add 失败（ESUBAGENT）：…`，且�
         # 最新位置、界面可见；上一份由 session/event 的 step/start 触发，在一个 microtask
         # 后写成空 developer/message（surfaceOp:replace 单节点）在同一个模型步骤内退休。
         # 开启时同一轮输入未变不重复注入，没有新输入既不注入也不退休；关闭开关或空渲染时
-        # （有输入时）只退休旧块、不清空日志。提示词随 language（默认英文、同一语言下固定），没有 header/tail/side/order 可配。
+        # （有输入时）只退休旧块、不清空日志。提示词随宿主界面语言（同一语言下固定），没有 header/tail/side/order 可配。
         historiesInjection:
           enabled: true       # 默认开启；有新输入的轮次注入一份 <historylogs>（旧块退休）
           entries: 10         # 至少展示多少条（同时是尾截断上限）

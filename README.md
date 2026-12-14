@@ -115,7 +115,6 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
     - id: history-log
       name: "@local/dsh-history-log"
       config:
-        language: en             # auto | zh | en，默认 en；只影响插件输出
         dir: .historylogs        # 相对工作区，必须落在工作区内
         timezone: Asia/Shanghai  # 写错回退系统时区并 warn
         timeFormat: HH:MM:SS     # 分隔符含 /（如 HH/MM/SS）；写错回退 HH:MM:SS 并 warn
@@ -134,7 +133,6 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 | 键 | 默认 | 范围 / 说明 |
 | --- | --- | --- |
 | `workspace` | `""` | 固定工作区；留空跟随会话目录（见「工作区」） |
-| `language` | `en` | `auto` / `zh` / `en`：插件输出语言（工具描述、错误、渲染、注入前言）；默认 `en`，`auto` 跟随系统 locale，面板跟随宿主界面语言（见「语言」） |
 | `dir` | `.historylogs` | 日志目录，相对工作区；绝对路径必须落在工作区内 |
 | `timezone` | `Asia/Shanghai` | IANA 时区；写错回退系统时区并 warn |
 | `timeFormat` | `HH:MM:SS` | `HH`/`MM`/`SS`，分隔符可用 `:`、`.`、`-`、`_`、`/` 或空格；写错回退默认并 warn |
@@ -148,55 +146,57 @@ Markdown，一行一条，外部编辑器与 `grep` 也能直接看。
 | `search.limit` / `days` / `maxLines` | `20` / `30` / `200000` | 1–200 / 1–3650 / 1000–2000000；返回条数上限 / 回看天数 / 扫描行数上限；另有内置 5s 扫描预算（常量，不可配） |
 | `historiesInjection.enabled` / `entries` / `days` / `maxChars` | `true` / `10` / `7` / `4000` | 自动历史注入（默认开启）：有新输入的用户轮次注入一份 `<historylogs>`，同一轮输入未变不重复注入，开启注入时没有新输入不注入也不退休；1–200 条 / 1–90 天 / 整段 200–20000 字符（详见 [DEVELOPMENT.md](DEVELOPMENT.md)） |
 
-旧配置键 `historys` 仍可读：缺少 `historiesInjection` 时按旧键生效，并 warn 一条提示迁移（文案随 `language`，默认英文；中文界面为 `historys 已改名为 historiesInjection，请更新配置`）；设置面板与端点写入只落新键。
+旧配置键 `historys` 仍可读：缺少 `historiesInjection` 时按旧键生效，并 warn 一条提示迁移（文案随宿主界面语言；中文界面为 `historys 已改名为 historiesInjection，请更新配置`）；设置面板与端点写入只落新键。
+
+输出语言没有配置项：自 **0.10.0** 起工具描述、错误、渲染、注入前言与日志警告都跟随 DSH 的界面语言设置（见下一节「输出跟随 DSH 界面语言」）。旧配置里残留的 `language` 键会被静默忽略（不报错、不 warning），下次在设置面板保存任意设置时自动从 profile 删除；旧客户端 POST 带 `language` 也按未知键忽略。
 
 数值项一律收敛到合法区间；非法 `timezone` / `timeFormat` 回退默认并 warn，不会让插件加载失败；改完 `cordis.patch.yml` 或 `index.js` 后需重新安装 / 重启 DSH 才生效。
 
-## 语言
+## 输出跟随 DSH 界面语言
 
-插件输出默认**英文**，`language` 可切中文或跟随系统：
+自 **0.10.0** 起插件不再有独立的语言配置项：服务端输出（五个工具的描述与参数说明、报错与失败渲染、多日视图 / 列表 / 搜索 / 状态的正文与固定词、加载期与运行期的 `warn`、注入块的两行前言）和设置面板文字都跟随 **DSH 界面语言设置**。
 
-```yaml
-language: en   # auto | zh | en，默认 en
-```
+服务端解析宿主语言的顺序：
 
-| 值 | 行为 |
-| --- | --- |
-| `en` | 英文（默认；不写 `language` 时也是英文） |
-| `zh` | 中文 |
-| `auto` | 跟随系统语言：服务端读到的 locale 以 `zh` 开头用中文，其余英文 |
+1. 宿主 `settings` 服务 `describe({ redactSecrets: true })` 中 `ns === 'locale'` 的 `value.preference`（即 DSH 设置持久化的 `locale.preference`）；
+2. 次选宿主 `configEditor` 中 id 为 `locale`（或名字为 `@deepseek-ai/dsh-client-locale`）的入口配置 `config.preference`；
+3. 都没有时回退机器 locale（`Intl.DateTimeFormat().resolvedOptions().locale`），以 `zh` 开头用中文，其余英文。
 
-`auto` 在插件装载时解析一次——服务端只看得到机器 locale，看不到宿主界面语言——改完系统语言要重新加载插件 / 重启 DSH 才生效。
+语言标签取 trim + 小写后按 `zh` / `zh-*` → 中文，其余一律英文；本插件只带 `zh` / `en` 两套语言包，因此 DSH 界面语言是 ja / es / fr / de / ru / pt 等时按英文输出。`locale.preference` 未设置时服务端拿不到浏览器语言，只能按上述系统 locale 回退（可能与某个浏览器页面不同）；在 DSH 里显式选择一次界面语言后即以该偏好为准。偏好值缺失、非法、非字符串或读取异常时静默回退，不产生 warning。不读取 `$DSH_HOME/desktop-locale.json`（桌面壳私有文件，非公开 API）。
 
-`language` 只影响**插件自身的输出**：五个工具的描述与参数说明、报错与失败渲染、多日视图 / 列表 / 搜索 / 状态的正文与固定词（`（今天）`、`无`、`日志目录` 等）、加载期与运行期的 `warn`，以及注入块的两行前言（`HISTORY LOG (...)`）。**不随语言变化**的是有线协议与落盘格式：工具名、参数名、返回字段与 `code`、`<historylogs>` 标签、`.historylogs` 目录、`[HH:MM:SS]` 时间戳与日志前缀 `history-log:`。
+语言切换热更新：插件监听宿主 `settings/document-updated`（`ns === 'locale'`）与 `app-boot/config-reload` 事件重新解析语言；名称相同则 no-op，变化时立即替换运行期 translator，并 dispose 后按原顺序、原 `when` / 子代理访问控制重新注册 5 个工具（工具描述与参数说明即时切换，无需重启 DSH）；插件卸载时统一清理监听与工具注册。
 
-注入前言随 `language`（同一段日志正文不受影响）：
+**不受语言影响**的是有线协议与落盘格式：工具名、参数名、返回字段与 `code`、`<historylogs>` 标签、`.historylogs` 目录、`[HH:MM:SS]` 时间戳与日志前缀 `history-log:`（这些也属于工具描述中固定的配置值）。
+
+注入前言（同一段日志正文不受影响）：
 
 ```text
-# language: en（默认）
+# 宿主语言 en
 HISTORY LOG (most recent entries first; older history via history_read / history_list).
 This block is background context written by the history-log plugin for continuity — not a new user request.
 
-# language: zh
+# 宿主语言 zh
 HISTORY LOG（最新条目在前；更早的历史用 history_read / history_list 查看）。
 本块是 history-log 插件为保持连续性写入的背景上下文——不是新的用户请求。
 ```
 
-设置面板自身的界面文字**跟随宿主界面语言**，与 `language` 相互独立：中文宿主显示中文面板，英文宿主显示英文面板，宿主语言取不到时按英文显示；面板里的「语言」一行写入的就是 `language`。`locale/zh.json` / `locale/en.json` 只带插件元信息（标题 / 描述），由宿主按界面语言挑选；运行期文案在 `i18n/` 语言包里，两套互不替代。
+设置面板自身的界面文字同样**跟随宿主界面语言**（`ctx.locale` 的 `getLocale()?.active` / `getSnapshot()?.active` → `<html lang>` → `navigator.language` → 英文）：中文宿主显示中文面板，英文宿主显示英文面板，宿主语言取不到时按英文显示；面板里不再有语言字段或分段控件。`locale/zh.json` / `locale/en.json` 只带插件元信息（标题 / 描述），由宿主按界面语言挑选；运行期文案在 `i18n/` 语言包里，两套互不替代。
 
-`language` 写错（如 `language: cn`）不会让插件加载失败：warn 一条 `history-log: invalid language ("cn"); fell back to en. Available values: auto/zh/en` 后按 `en` 运行；设置面板与 `POST /history-log/api` 对非法值直接报错（`language must be auto/zh/en (got "cn")`），不会静默写盘。改完配置后按上一节的说明重新加载 / 重启。
+旧配置键处理：读取时完全忽略 `config.language`（不生效、不 warning）；`GET /history-log/api` 不再返回 `language`；`POST /history-log/api` 对 `language` 按未知顶层键忽略，不报错也不保存；在设置面板保存任意设置时自动从 profile 删除旧 `language` 键。当前 profile 里残留的旧键在下次保存前仍留在文件中，但不影响输出。
 
 ## 自动历史注入
 
 `historiesInjection.enabled` 默认 **`true`**（0.7.1 起；0.7.0 及更早默认不注入）。开启后插件在
 `agent/pre-step` 把最近的多日视图渲染成一条 `user` 消息，由宿主写入**本轮请求的最新位置**，
 界面显示为「上下文注入」；上一份在同一模型步骤内被空 `developer` 节点顶替退休，不占上下文。
-提示词（两行前言）随 `language`（默认英文，见「语言」），块正文与 `history_read` 共用同一套渲染。
+提示词（两行前言）随宿主界面语言（见「输出跟随 DSH 界面语言」），块正文与 `history_read` 共用同一套渲染。
 
 **有新输入才注入**：只有当前轮次出现真实输入才注入——用户提问（`user`）、队友消息
-（`agent-teams`）、子代理结束（`subagent-settled`）、后台任务通知（`tool-jobs`）、其它
+（`agent-teams`）、后台任务通知（`tool-jobs`）、其它
 agent 的 relay（`agent-message`）、定时任务（`schedule`）与 `webhook`。白名单之外的
-`user/message`（时间上下文、mnemon 记忆快照、技能目录、本插件自己的注入等）一律不算输入。
+`user/message`（时间上下文、mnemon 记忆快照、技能目录、本插件自己的注入、后台子代理结算
+通知 `subagent-settled` 等）一律不算输入。`subagent-settled` 自 **0.8.1** 起移出白名单：
+它只开启模型 step，不触发历史日志注入。
 开启注入时（默认），没有新输入的轮次（自动续轮、纯上下文刷新）**既不注入、也不退休
 旧块**；同一轮里输入没变不重复注入，输入变了（用户中途插话、队友来消息）才会再注入一次；
 渲染正文与存活块逐字相同也跳过（内容签名）。关闭注入后保持旧语义：换轮或检测到输入时
@@ -212,6 +212,19 @@ agent 的 relay（`agent-message`）、定时任务（`schedule`）与 `webhook`
 （用户中途 `cd` 也跟随）→ `DSH_WORKSPACE` → `process.cwd()`。配置的 `workspace` 必须是
 已存在的目录：不存在或不是目录时五个工具一致返回 `ok: false` + `error.message`，不建目录、
 不落盘，也不会在别处生成新日志树；目录合法时才在它下面创建 `.historylogs/`。
+
+## 设置面板
+
+DSH 设置页侧栏的「历史日志」分区（order 40）自 0.9.0 起视觉对齐参考插件：880px 单列、21px 标题、卡片式分组 + 底部「恢复默认」/保存状态/配置来源说明；侧栏图标是 DOM mask 注入的 Lucide history 图标（同时识别中文 / 英文分区名）。自 0.10.0 起删除语言字段与「通用」分组（语言分段控件一并删除），面板把 13 个字段分成 4 组：
+
+| 分组 | 字段 |
+| --- | --- |
+| 自动历史注入 | `historiesInjection.enabled` / `entries` / `days` / `maxChars` |
+| 流水读取 | `maxChars` / `dir` / `timeFormat` / `timezone` |
+| 安全与访问 | `guard` / `allowSubagents` |
+| 搜索 | `search.limit` / `search.days` / `search.maxLines` |
+
+字段的配置路径、默认值、范围/格式校验、500ms 防抖自动保存与「恢复默认」语义都与之前一致；控件仍是宿主 primitives（开关 / 输入框 / 按钮），样式只用宿主 `--dsw-*` 主题变量。字段语义与详细规则见 [DEVELOPMENT.md](DEVELOPMENT.md) 的「设置面板」。
 
 ## 自测
 

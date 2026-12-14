@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../index.js'
+import { withHostLocale } from './support/locale.mjs'
 
 const OPEN = '<historylogs>'
 const CLOSE = '</historylogs>'
@@ -92,7 +93,8 @@ function fakeHost(root) {
 async function boot(config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-defaults-'))
   const host = fakeHost(root)
-  apply(host.ctx, { language: 'zh', timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
+  withHostLocale(host.ctx, 'zh')
+  apply(host.ctx, { timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
   return { root, ...host }
 }
 
@@ -298,16 +300,16 @@ function ok(message) {
     ['history_add', 'history_list', 'history_read', 'history_search', 'history_status'],
     '默认仍注册五个工具',
   )
-  assert.deepEqual(off.handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event'],
-    '默认配置也挂 pre-step + session/event（注入与退休）')
+  assert.deepEqual(off.handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event', 'settings/document-updated', 'app-boot/config-reload'],
+    '默认配置也挂 pre-step + session/event（注入与退休）+ 宿主语言跟随监听')
   assert.equal(off.handlers[0].options?.global, true, '必须 global')
   assert.equal(off.handlers[1].options?.global, true, '必须 global')
   assert.deepEqual(off.warns, [], `默认配置不该有 warning：${off.warns.join(' | ')}`)
   await rm(off.root, { recursive: true, force: true })
 
   const on = await boot({ historiesInjection: { enabled: true } })
-  assert.deepEqual(on.handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event'],
-    '开启后仍只有这两个监听')
+  assert.deepEqual(on.handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event', 'settings/document-updated', 'app-boot/config-reload'],
+    '开启后仍是这四个监听（注入/退休 + 语言跟随）')
   assert.equal(on.handlers[0].options?.global, true, '必须 global')
   assert.equal(on.handlers[1].options?.global, true, '必须 global')
   assert.equal(on.handlers.some((handler) => handler.name === 'llm/stream'), false, '没有 llm/stream 监听')

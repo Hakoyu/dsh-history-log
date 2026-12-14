@@ -1,5 +1,88 @@
 # CHANGELOG — dsh-history-log
 
+## 0.10.0
+
+**删除 `language` 配置项，插件输出与工具描述跟随 DSH 界面语言设置（PLAN-01）。**
+
+- 服务端语言解析（`i18n/index.js` / `index.js`）：新增 `languageFromTag()` 与
+  `resolveHostLanguage(ctx)`；优先 `settings.describe({ redactSecrets: true })` 的
+  `ns === 'locale'` 行 `value.preference`，其次 `configEditor` 的 locale 入口
+  `config.preference`，最后回退 `Intl` 系统 locale（`zh*` → zh，其余 → en）；标签 trim +
+  小写后 `zh` / `zh-*` → zh，其余一律 en（只带 zh/en 两包）；缺失、非法、非字符串或读取异常
+  静默逐级回退，不产生 warning。删除 `LANGUAGES` / `DEFAULT_LANGUAGE` / `normalizeLanguage` /
+  `resolveLanguage` 等旧配置语言逻辑与过期注释，保留 `createTranslator` / `systemLocale` / 键集校验。
+- 删除 `warn.language` 与 `error.config.language` 两个语言专用键（zh / en 各 162 → 160）。
+- 配置兼容：`readConfig` 完全忽略旧 `config.language`（不 warning、不影响输出）；
+  `configDocument()` / `GET /history-log/api` 不再返回 `language`；`readConfigPatch` 删除
+  `language` 分支（旧客户端 POST `language` 按未知顶层键忽略、不报错不写盘）；
+  `editor.edit` 保存任意设置时 `delete next.language`，下次面板保存自动清掉 profile 旧键
+  （不在 apply 时主动改 profile）。
+- 热更新：`apply` 通过 `ctx.effect` 监听 `settings/document-updated`（`ns === 'locale'`）与
+  `app-boot/config-reload`，重新解析语言，相同则 no-op；变化时更新运行期 `settings.t`
+  （错误 / 警告 / 注入前言 / 渲染 / 配置端点即时跟随）并 dispose 后按原顺序重新注册 5 个工具
+  （新描述与参数说明；保持 `when` / `guarded` ESUBAGENT / `allowSubagents` 访问控制、参数结构与
+  注册顺序）；工具注册与语言监听各由一个 `ctx.effect` 拥有，插件卸载统一清理。
+- 设置页（`client.js`）：删除 `language` 字段、`LanguageRow` / `segmentStep` / `SEGMENT_*`、
+  语言专用 `TEXT` 键、`.hl-seg*` CSS 与对应 `__test` 导出；删除空掉的「通用」分组，
+  `GROUPS` 5 → 4、字段 14 → 13（自动历史注入 / 流水读取 / 安全与访问 / 搜索）；面板文案继续
+  跟随宿主 `localeFace`（保留 `detectLocale` / `normalizeLocale` / `makeTranslator`）。
+- `cordis.patch.yml` 删除默认 `language: en` 与说明；`locale/zh.json` / `locale/en.json` 的
+  description 改为输出跟随 DSH 界面语言；README / DEVELOPMENT 同步语言节、配置表、分组表、
+  i18n 键数（160）、热更新与测试说明；`package.json` 版本 0.10.0。
+- 测试：新增 `test/support/locale.mjs` 夹具（fake ctx 提供 settings.describe 的 locale row），
+  所有旧 `{language:'zh'}` 夹具改为宿主 locale 驱动；`probe-i18n.mjs` 重写为语言解析优先级与
+  回退/非法/非 zh、旧键忽略与保存清理、GET/POST 兼容、热更新重注册/同值 no-op/dispose 清理及
+  160 键；`probe-client.mjs` 改为 13 字段 / 4 分组 / 无 radiogroup 与 `.hl-seg*` / 英文渲染；
+  `probe-client-api.mjs` 验证 GET 无 language、POST 带 language 被忽略且保存清理 profile 旧键；
+  `probe-review-fixes.mjs` 版本断言改为 0.10.0；监听顺序断言同步加入两个语言跟随监听。
+
+## 0.9.0
+
+**设置页 UI 改版（视觉对齐 `@copylee/dsh-computer-use`）+ 侧栏导航图标**（PLAN-01）。
+
+- `client.js` 呈现层：`.hl-section` 改为 880px 单列 / gap 18 / padding-bottom 40，标题 21px/650、
+  副标题 13px/1.65 secondary；字段分成 5 个卡片分组（通用 / 自动历史注入 / 流水读取 /
+  **安全与访问** / 搜索，`guard` 与 `allowSubagents` 移入 `access` 组）；每组渲染
+  `section.hl-card` + `hl-cardHeader` + `h3.hl-cardTitle`；布尔行用 ToggleRow 式两端对齐，
+  文本/数字行两列网格 + hover、去掉行分隔线；页脚/来源/错误条/加载对齐参考卡片样式；
+  样式只用宿主 `--dsw-*` token，不引入参考私有 `--dshcu-accent` 或硬编码颜色。
+- `language` 改为三段分段控件 `.hl-seg`（`role=radiogroup/radio`、`aria-checked`、
+  ArrowLeft/Right/Up/Down 与 Enter/Space 键盘切换）；字段仍为 `kind:'text'`、`pattern`、
+  `fallback:'en'`、`validateDraft` 不变，提交值仍是 `auto` / `zh` / `en` 字符串。
+- 控件继续使用宿主 `primitives.Input` / `primitives.Switch` / `primitives.Button`；
+  核对真实 `Input` 源码后发现 `className` 落在外层 span 上，`.hl-input` 给外框（13px、
+  radius-md、border-l2、bg-layer-3、hover l3、focus 3px 环），`.hl-input input` 覆盖内层字号，
+  NumberRow 的本地文本同步/校验/失焦回退不变。
+- 侧栏导航图标：`installNavIcon()` 扫描 `[role="dialog"] nav button`，按标签
+  `历史日志` / `History Log` 打 `data-dsh-history-log-settings-nav`，用并入同一样式字符串的
+  mask 规则画 16×16 Lucide `history` 图标（data URI + `currentColor`）并隐藏原首个子节点；
+  `MutationObserver`（childList/subtree/characterData）+ rAF 节流，`ctx.effect` 清理；
+  无 `document` 环境安全跳过；仍然只追加一个 `<style data-plugin-css>` 标签。
+- 测试：`test/probe-client.mjs`（105 条）新增分组/卡片结构、分段控件渲染与 `segmentStep`、
+  样式 token/颜色/类名声明、单一样式标签、英文分组与分段标签断言；`test/probe-config.mjs`
+  静态断言 `guard` / `allowSubagents` 在 `access` 组；新增 `test/probe-nav-icon.mjs`（19 条，
+  假 document/MutationObserver/rAF，不依赖 React）；`test/probe-review-fixes.mjs` 版本断言改为
+  0.9.0。既有字段数量/默认值/校验/保存/传输断言全部保留。
+- 文档：README 新增「设置面板」分组表与语言分段说明；DEVELOPMENT 设置面板字段表同步为
+  5 个分组（修正旧称「记录 / 规则」）、补充 UI 与导航图标实现、测试清单；版本号 0.9.0。
+
+## 0.8.1
+
+**修复：`subagent-settled`（后台子代理结算通知）不再触发历史日志注入**（PLAN-01）。
+
+- `index.js`：`INPUT_KINDS` 删除 `subagent-settled`，注释同步；其余白名单来源
+  （`user` / `agent-teams` / `tool-jobs` / `agent-message` / `schedule` / `webhook`）行为不变。
+  仅含结算通知的 turn 走 `no-new-input`：不注入、不退休旧块、`inputVersion` 不推进；同轮含
+  `agent-teams` 等白名单输入仍照常注入一次。背景：AgentTeams 成员结束时宿主先发 `agent-teams`
+  消息，随后后台子代理结算又发 `subagent-settled` 通知，旧白名单把后者当成新输入，诱发了对
+  背景历史日志块的重复进度回复；本次只消除注入，通知仍会开启模型 step（宿主/模型侧行为不在
+  插件控制内）。
+- 测试：`test/probe-session-inject.mjs` 更新 76-turn 回放期望（白名单输入 turn 72→70、输入版本
+  94→79），新增用例覆盖仅 `subagent-settled` 不注入/不退休/版本不推进、同轮先 `subagent-settled`
+  后 `agent-teams` 仍注入一次、仅 `subagent-settled` 的后续 turn 不产生注入；
+  `test/probe-review-fixes.mjs` 的版本断言改为 0.8.1。
+- 文档：README / DEVELOPMENT 的输入白名单说明移除 `subagent-settled` 并补充排除说明；版本号 0.8.1。
+
 ## 0.8.0
 
 **国际化（i18n）**：插件输出默认英文，`language: auto | zh | en` 可切中文或跟随系统；设置面板、`cordis.patch.yml` 与文档同步。
@@ -40,7 +123,7 @@
 
 **行为变更：自动历史注入正式默认开启**——`historiesInjection.enabled` 默认 `true`，客户端 fallback、告警文案、README、locale、`cordis.patch.yml` 与两份探针同步。
 
-**注入时机改为「有新输入才注入」**（并入 PLAN-06）：以 `agent/pre-step` 的 claimed 消息（`payload.messages`）判定本轮输入、按消息 id 与随后落盘的 `user/message` 对账（避免同一条输入二次注入），白名单 `user` / `agent-teams` / `subagent-settled` / `tool-jobs` / `agent-message` / `schedule` / `webhook`（`dsh-mnemon`、time-context 等上下文不算输入），开启注入时，没有新输入的轮次不注入也不退休，同轮内新输入可二次注入，内容相同记 `unchanged-content`，`__historyState()` 增 `inputSeq`/`injectedSeq`/`inputVersion`/`injectedVersion`/`claims`/`claimInputs`。
+**注入时机改为「有新输入才注入」**（并入 PLAN-06）：以 `agent/pre-step` 的 claimed 消息（`payload.messages`）判定本轮输入、按消息 id 与随后落盘的 `user/message` 对账（避免同一条输入二次注入），白名单 `user` / `agent-teams` / `subagent-settled`（0.8.1 已移出）/ `tool-jobs` / `agent-message` / `schedule` / `webhook`（`dsh-mnemon`、time-context 等上下文不算输入），开启注入时，没有新输入的轮次不注入也不退休，同轮内新输入可二次注入，内容相同记 `unchanged-content`，`__historyState()` 增 `inputSeq`/`injectedSeq`/`inputVersion`/`injectedVersion`/`claims`/`claimInputs`。
 
 **评审 16 项**：
 

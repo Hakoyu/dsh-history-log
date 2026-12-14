@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../index.js'
+import { withHostLocale } from './support/locale.mjs'
 
 const HOST = '127.0.0.1:43129'
 
@@ -132,7 +133,8 @@ const TOOLS = ['history_add', 'history_read', 'history_list', 'history_status', 
 async function boot(options = {}, config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-config-'))
   const host = fakeHost(root, options)
-  apply(host.ctx, { language: 'zh', ...config })
+  withHostLocale(host.ctx, options.locale ?? 'zh')
+  apply(host.ctx, config)
   return { root, ...host }
 }
 
@@ -218,7 +220,8 @@ function ok(label) {
   const goodHost = fakeHost(goodRoot)
   const good = join(goodRoot, 'good')
   await mkdir(good, { recursive: true })
-  apply(goodHost.ctx, { language: 'zh', workspace: good })
+  withHostLocale(goodHost.ctx, 'zh')
+  apply(goodHost.ctx, { workspace: good })
   const accepted = await call(goodHost.tools, 'history_add', { text: '工作区合法' })
   assert.equal(accepted.ok, true, JSON.stringify(accepted))
   assert.equal(accepted.workspace, good)
@@ -531,15 +534,20 @@ function fakeEditor(config = {}) {
 
 {
   // probe-client.mjs 要靠宿主 app/node_modules 里的 React 才跑得起来；这里做同等
-  // 目标的静态检查：新字段必须在「流水读取」组里、布尔且 fallback:false，
+  // 目标的静态检查：新字段必须在「安全与访问」组里、布尔且 fallback:false，
   // label/hint 也都写进了 TEXT（中文字典即键）。
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
   const field = /id: 'allowSubagents',[\s\S]{0,400}?\n      \},/.exec(source)?.[0] ?? ''
   assert.notEqual(field, '', 'client.js 的 FIELDS 里应有 allowSubagents 字段')
-  assert.match(field, /group: 'read'/, field)
+  assert.match(field, /group: 'access'/, field)
   assert.match(field, /path: \['allowSubagents'\]/, field)
   assert.match(field, /kind: 'boolean'/, field)
   assert.match(field, /fallback: false/, field)
+  const guard = /id: 'guard',[\s\S]{0,200}?\n      \},/.exec(source)?.[0] ?? ''
+  assert.notEqual(guard, '', 'client.js 的 FIELDS 里应有 guard 字段')
+  assert.match(guard, /group: 'access'/, guard)
+  assert.match(guard, /path: \['guard'\]/, guard)
+  assert.match(guard, /kind: 'boolean'/, guard)
   const label = /label: '([^']+)'/.exec(field)?.[1]
   const hint = /hint: '([^']+)'/.exec(field)?.[1]
   assert.equal(label, '允许子代理使用', `label 文案：${label}`)
@@ -548,7 +556,7 @@ function fakeEditor(config = {}) {
     assert.ok(source.includes(`      '${text}': '`), `TEXT 缺少译文键：${text}`)
     assert.ok(source.split(`'${text}'`).length - 1 >= 2, `label/hint 应同时出现在 FIELDS 与 TEXT：${text}`)
   }
-  ok('client.js 静态检查：allowSubagents 在「流水读取」组（boolean / fallback:false），label+hint 均进 TEXT 中英表')
+  ok('client.js 静态检查：guard / allowSubagents 在「安全与访问」组（boolean / fallback:false），label+hint 均进 TEXT 中英表')
 }
 
 await rm(DSH_HOME, { recursive: true, force: true })

@@ -4,10 +4,18 @@
  * Two zero-dependency ESM bundles (`./zh.js`, `./en.js`) plus the helpers the
  * plugin needs at runtime:
  *
- *   - `resolveLanguage(language)` maps the configured `language` value
- *     ('auto' | 'zh' | 'en') to the bundle that is actually used. 'auto' follows
- *     the machine locale (`Intl.DateTimeFormat().resolvedOptions().locale`);
- *     anything starting with `zh` becomes 'zh', everything else 'en'.
+ *   - `resolveHostLanguage(ctx)` resolves the bundle language from the DSH
+ *     host settings: `settings.describe()` row `ns === 'locale'`
+ *     (`value.preference`) first, then a `configEditor` entry for the locale
+ *     plugin (`options.id === 'locale'` / `@deepseek-ai/dsh-client-locale`,
+ *     `options.config.preference`), finally the machine locale from
+ *     `systemLocale()` (`zh*` → 'zh', anything else → 'en'). Every read is
+ *     optional and try/catch-guarded; a missing/invalid value falls back
+ *     silently, never warns.
+ *   - `languageFromTag(value)` maps one language tag to a shipped bundle:
+ *     trimmed + lowercased, `zh`/`zh-*` → 'zh', any other non-empty string →
+ *     'en' (the plugin only ships zh and en; ja/es/fr/... therefore use en),
+ *     non-string/blank → null.
  *   - `createTranslator(language)` returns `t(key, params)`: `{name}`
  *     placeholders are filled from `params`; a key missing from the selected
  *     bundle falls back to the English bundle, and a key missing from both is
@@ -20,9 +28,9 @@
  * host's plugin-meta contract (title/description), while these keys are
  * runtime strings for tools, errors and the injected block.
  *
- * The host only exposes a system locale to the server, never the UI language,
- * so the settings panel keeps following the host UI (see client.js) while this
- * translator follows the `language` config.
+ * The host settings panel and the plugin output both follow the DSH
+ * interface language; there is no plugin-level language config (removed in
+ * 0.10.0).
  */
 
 import en from './en.js'
@@ -31,25 +39,19 @@ import zh from './zh.js'
 /** The two server-side bundles, keyed by language id. */
 export const bundles = { zh, en }
 
-/** Values accepted by the `language` config key. */
-export const LANGUAGES = ['auto', 'zh', 'en']
-
-/** The documented default: English unless the user opted in. */
-export const DEFAULT_LANGUAGE = 'en'
-
 /** The bundle used when a key is missing from the selected language. */
 const FALLBACK_LANGUAGE = 'en'
 
 /**
- * Normalize a configured `language` value.
- * @param {unknown} value raw config value
- * @returns {'auto'|'zh'|'en'|null} the normalized value, or `null` when invalid
- *   (an absent value means the documented default, not an error)
+ * Map a host language tag to the bundle this plugin ships.
+ * @param {unknown} value raw host language tag
+ * @returns {'zh'|'en'|null} `null` when the value is not a usable tag
  */
-export function normalizeLanguage(value) {
-  if (value === undefined) return DEFAULT_LANGUAGE
-  const text = typeof value === 'string' ? value.trim().toLowerCase() : ''
-  return LANGUAGES.includes(text) ? text : null
+export function languageFromTag(value) {
+  if (typeof value !== 'string') return null
+  const tag = value.trim().toLowerCase()
+  if (tag === '') return null
+  return tag === 'zh' || tag.startsWith('zh-') ? 'zh' : FALLBACK_LANGUAGE
 }
 
 /**
@@ -66,18 +68,49 @@ export function systemLocale() {
   }
 }
 
+/** Read the locale preference from the host `settings` service (optional). */
+function preferenceFromSettings(ctx) {
+  try {
+    const settings = typeof ctx?.get === 'function' ? ctx.get('settings') : undefined
+    const rows = settings?.describe?.({ redactSecrets: true })
+    if (!Array.isArray(rows)) return null
+    const row = rows.find((item) => item?.ns === 'locale')
+    return languageFromTag(row?.value?.preference)
+  } catch {
+    return null
+  }
+}
+
+/** Read the locale preference from the host `configEditor` service (optional). */
+function preferenceFromConfigEditor(ctx) {
+  try {
+    const editor = typeof ctx?.get === 'function' ? ctx.get('configEditor') : undefined
+    const rows = editor?.entries?.()
+    if (!Array.isArray(rows)) return null
+    const row = rows.find((item) => item?.options?.id === 'locale'
+      || item?.options?.name === '@deepseek-ai/dsh-client-locale')
+    return languageFromTag(row?.options?.config?.preference)
+  } catch {
+    return null
+  }
+}
+
 /**
- * Resolve the bundle language that is actually used.
- * @param {unknown} language configured value ('auto' | 'zh' | 'en'; invalid
- *   values are handled by `readConfig`, here they behave like 'auto')
- * @param {string} [locale] test seam: override the system locale
+ * Resolve the language of the plugin output from the DSH host settings.
+ *
+ * Priority: `settings.describe()` locale preference → `configEditor` locale
+ * entry → machine locale (`systemLocale()`). Only usable values participate;
+ * any read error, missing service or invalid preference falls through
+ * silently to the next source, and a system locale that itself yields no
+ * usable tag ends at English.
+ * @param {object} [ctx] plugin context (only optional `get` is touched)
  * @returns {'zh'|'en'}
  */
-export function resolveLanguage(language, locale = undefined) {
-  const normalized = typeof language === 'string' ? language.trim().toLowerCase() : ''
-  if (normalized === 'zh' || normalized === 'en') return normalized
-  const tag = locale === undefined ? systemLocale() : String(locale ?? '')
-  return /^zh/i.test(tag) ? 'zh' : FALLBACK_LANGUAGE
+export function resolveHostLanguage(ctx) {
+  return preferenceFromSettings(ctx)
+    ?? preferenceFromConfigEditor(ctx)
+    ?? languageFromTag(systemLocale())
+    ?? FALLBACK_LANGUAGE
 }
 
 /**
@@ -95,14 +128,14 @@ function interpolate(template, params) {
 /**
  * Build the runtime translator.
  *
- * @param {unknown} language configured value or a resolved 'zh' / 'en'
- * @param {{ warn?: (message: string) => void, locale?: string }} [options]
+ * @param {unknown} language a resolved 'zh' / 'en' (or any language tag)
+ * @param {{ warn?: (message: string) => void }} [options]
  *   `warn` receives one development-time message per key that is missing from
  *   the selected bundle (never called when both bundles have the key).
  * @returns {(key: string, params?: Record<string, unknown>) => string}
  */
-export function createTranslator(language, { warn, locale } = {}) {
-  const selected = resolveLanguage(language, locale)
+export function createTranslator(language, { warn } = {}) {
+  const selected = languageFromTag(language) ?? FALLBACK_LANGUAGE
   const bundle = bundles[selected] ?? bundles[FALLBACK_LANGUAGE]
   const fallback = bundles[FALLBACK_LANGUAGE]
   const reported = new Set()

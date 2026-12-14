@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 
 import { __historyState, __resetState, __stateSizes, apply } from '../index.js'
 import { candidateAppDirs } from './support/app-modules.mjs'
+import { withHostLocale } from './support/locale.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const HOST = '127.0.0.1:43129'
@@ -91,7 +92,8 @@ function fakeHost(root, options = {}) {
 async function boot(config = {}, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-review-'))
   const host = fakeHost(root, options)
-  apply(host.ctx, { language: 'zh', ...config })
+  withHostLocale(host.ctx, options.locale ?? 'zh')
+  apply(host.ctx, config)
   return { root, ...host }
 }
 
@@ -169,14 +171,14 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
   assert.equal(get.json.settings.historiesInjection.enabled, true, 'settings 副本同源')
 
   const packageJson = JSON.parse(await readFile(join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(packageJson.version, '0.8.0', '目标版本必须是 0.8.0（读到的是本插件自己的 package.json）')
+  assert.equal(packageJson.version, '0.10.0', '目标版本必须是 0.10.0（读到的是本插件自己的 package.json）')
   assert.equal(packageJson.scripts?.test, 'node test/run-all.mjs', 'npm test 必须聚合全部探针')
 
   const clientSource = await readFile(join(ROOT, 'client.js'), 'utf8')
   const enabledField = /id: 'enabled',[\s\S]{0,400}?fallback: true/.exec(clientSource)
   assert.ok(enabledField, 'client.js 的 enabled 字段 fallback 必须是 true（面板默认开启）')
   await rm(root, { recursive: true, force: true })
-  ok('F1：GET 读回默认 enabled:true，package.json=0.8.0 + npm test，client.js fallback:true')
+  ok('F1：GET 读回默认 enabled:true，package.json=0.10.0 + npm test，client.js fallback:true')
 }
 
 /* ------------------------- 2. F2：ReDoS 拒绝与普通正则 --------------- */

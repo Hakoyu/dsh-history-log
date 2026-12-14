@@ -43,6 +43,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { __historyState, apply } from '../index.js'
+import { withHostLocale } from './support/locale.mjs'
 
 const PREFIX = [
   'HISTORY LOG（最新条目在前；更早的历史用 history_read / history_list 查看）。',
@@ -53,6 +54,8 @@ const CLOSE = '</historylogs>'
 const SOURCE = { kind: 'dsh-history-log' }
 const RECALL = { kind: 'dsh-history-log', form: 'recall' }
 const RETIRED = { kind: 'dsh-history-log', form: 'recall-retired' }
+/** 触发历史日志注入的输入来源（与 index.js 的 INPUT_KINDS 白名单一致；0.8.1 起不含 subagent-settled）。 */
+const INPUT_KINDS = new Set(['user', 'agent-teams', 'tool-jobs', 'agent-message', 'schedule', 'webhook'])
 
 /* --------------------------------------------------------------- fake host */
 
@@ -229,7 +232,8 @@ function freshPlugin() {
 async function boot(options = {}, config = {}, plugin = { apply, __historyState }) {
   const root = await mkdtemp(join(tmpdir(), 'history-inject-'))
   const host = fakeHost(root, options)
-  plugin.apply(host.ctx, { language: 'zh', ...config })
+  withHostLocale(host.ctx, 'zh')
+  plugin.apply(host.ctx, config)
   return { root, ...host, state: () => plugin.__historyState() }
 }
 
@@ -428,8 +432,8 @@ function assertNoOutOfStepDeveloper(session) {
 
 {
   const { root, handlers, warns } = await boot({}, {})
-  assert.deepEqual(handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event'],
-    '两个监听：pre-step 注入 + session/event 退休')
+  assert.deepEqual(handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event', 'settings/document-updated', 'app-boot/config-reload'],
+    '四个监听：pre-step 注入 + session/event 退休 + 宿主语言跟随')
   assert.equal(handlers[0].options?.global, true, 'pre-step 必须广播到所有 agent')
   assert.equal(handlers[1].options?.global, true, 'session/event 必须广播到所有会话')
   assert.equal(handlers.some((entry) => entry.name === 'llm/stream'), false, 'llm/stream 通道已删除')
@@ -650,7 +654,8 @@ function assertNoOutOfStepDeveloper(session) {
   const session = fakeSession('session-toggle', root)
   try {
     const enabledHost = fakeHost(root, { session })
-    apply(enabledHost.ctx, { language: 'zh', historiesInjection: { enabled: true } })
+    withHostLocale(enabledHost.ctx, 'zh')
+    apply(enabledHost.ctx, { historiesInjection: { enabled: true } })
     await call(enabledHost.tools, session, 'history_add', { text: '同轮切换开关', time: '09:06:00' })
     await runStep(enabledHost, session, { turn: 1, stepNumber: 1, claimed: [claimInput()] })
     const injectedSeq = live(session)[0].seq
@@ -659,7 +664,8 @@ function assertNoOutOfStepDeveloper(session) {
     // The panel writes the config and the host re-applies the plugin on the
     // same session (module-level turn state still remembers turn 1).
     const disabledHost = fakeHost(root, { session })
-    apply(disabledHost.ctx, { language: 'zh', historiesInjection: { enabled: false } })
+    withHostLocale(disabledHost.ctx, 'zh')
+    apply(disabledHost.ctx, { historiesInjection: { enabled: false } })
     const disabledClaim = claimInput()
     const decision = await runStep(disabledHost, session, { turn: 2, stepNumber: 1, claimed: [disabledClaim] })
     assert.deepEqual(decision, { kind: 'enter', messages: [disabledClaim] }, '关闭开关后不注入')
@@ -1431,7 +1437,9 @@ function assertNoOutOfStepDeveloper(session) {
 /* -------- 34. 真实 76-turn 会话的等价回放（claim 模型 + id 对账） -------- */
 
 // 取自本机真实会话 --D-AgentGameWorkSpace--/session-b06c41fe-f389-4c75-96c9-d3f1e93c8061
-// 的 turn/step/输入结构（76 turn / 309 step / 72 个有输入 turn；turn 10/12/16/75 无输入）。
+// 的 turn/step/输入结构（76 turn / 309 step / 原始 72 个有输入 turn；其中 turn 44 / 50 只有
+// subagent-settled，0.8.1 起不再算白名单输入，所以白名单输入 turn 为 70 个；turn 10/12/16/75
+// 本来就没有输入）。保留原始输入 kind（含 subagent-settled）以如实回放真实结构。
 // 交付测试不依赖该会话文件，只回放它的结构。
 const REAL_76_TURNS = [
   [1, 20, ['user', 'tool-jobs']],
@@ -1522,7 +1530,8 @@ const REAL_76_TURNS = [
   for (const [turn, steps, inputs] of REAL_76_TURNS) {
     await call(tools, session, 'history_add', { text: '76-turn 回放流水 ' + (++logCounter), time: '13:00:00' })
     const claimed = inputs.map((kind, index) => claimInput(kind, '真实会话 turn ' + turn + ' 第 ' + index + ' 条输入'))
-    inputMessages += claimed.length
+    const whitelistedInputs = inputs.filter((kind) => INPUT_KINDS.has(kind))
+    inputMessages += whitelistedInputs.length
     const beforeRetired = developerEvents(session).length
     const blocksBefore = live(session).map((event) => event.seq)
     const reasons = []
@@ -1542,17 +1551,17 @@ const REAL_76_TURNS = [
     totalInjections += injectedSum
     perTurn.push({
       turn,
-      hasInput: inputs.length > 0,
+      hasInput: whitelistedInputs.length > 0,
       reasons,
       injectedSum,
       retiredDelta: developerEvents(session).length - beforeRetired,
       blockKept: JSON.stringify(blocksBefore) === JSON.stringify(live(session).map((event) => event.seq)),
     })
   }
-  const inputTurns = REAL_76_TURNS.filter(([, , inputs]) => inputs.length > 0).length
-  assert.equal(inputTurns, 72, '真实会话有 72 个有输入 turn')
-  assert.equal(totalInjections, 72, '每个有输入 turn 恰好注入一次：' + totalInjections + ' vs ' + inputTurns)
-  for (const turnNumber of [10, 12, 16, 75]) {
+  const inputTurns = REAL_76_TURNS.filter(([, , inputs]) => inputs.some((kind) => INPUT_KINDS.has(kind))).length
+  assert.equal(inputTurns, 70, '真实会话有 70 个白名单输入 turn（turn 44 / 50 只有 subagent-settled）')
+  assert.equal(totalInjections, 70, '每个白名单输入 turn 恰好注入一次：' + totalInjections + ' vs ' + inputTurns)
+  for (const turnNumber of [10, 12, 16, 44, 50, 75]) {
     const row = perTurn.find((item) => item.turn === turnNumber)
     assert.ok(row, 'turn ' + turnNumber + ' 缺失')
     assert.equal(row.injectedSum, 0, 'turn ' + turnNumber + ' 不应注入')
@@ -1568,7 +1577,7 @@ const REAL_76_TURNS = [
   assert.equal(state.inputVersion, inputMessages, '输入版本按 id 累计')
   assert.equal(state.injectedVersion, inputMessages, '所有输入都已注入')
   await rm(root, { recursive: true, force: true })
-  ok('真实 76-turn 回放：总注入 72=有输入 turn 72；turn 10/12/16/75 全 no-new-input、不退休、旧块原位；turn 74 注入')
+  ok('真实 76-turn 回放：总注入 70=白名单输入 turn 70；turn 10/12/16/44/50/75 全 no-new-input、不退休、旧块原位；turn 74 注入')
 }
 
 /* -------- 35. PLAN-08 F1 空历史：step1 empty 且版本对齐；step2 same-turn、无事件 --- */
@@ -1680,6 +1689,108 @@ const REAL_76_TURNS = [
   assert.equal(live(session).length, 1, 'append 块恰好写一次')
   await rm(root, { recursive: true, force: true })
   ok('PLAN-08 F1 重复收集：L1 降级 appendFallback 对同一批无 id claimed 只计 1 次（inputVersion=1）')
+}
+
+/* ---- 38. 0.8.1：仅 subagent-settled 不算输入；同轮含 agent-teams 仍注入一次 ---- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-subagent-settled', root)
+  await call(tools, session, 'history_add', { text: '结算通知不触发注入', time: '09:52:00' })
+
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput('user', '人类提问')] })
+  const firstSeq = live(session)[0].seq
+  let state = __historyState()
+  assert.equal(state.inputVersion, 1)
+  assert.equal(state.injectedVersion, 1)
+  const retiredAfterFirst = developerEvents(session).length
+
+  // 仅 subagent-settled（后台子代理结算通知）：不注入、不退休旧块、不推进版本，reason=no-new-input。
+  const settlement = claimInput('subagent-settled', 'Background subagent agent-1 finished')
+  let decision = await runStep({ handlers }, session, { turn: 2, stepNumber: 1, claimed: [settlement] })
+  assert.deepEqual(decision, { kind: 'enter', messages: [settlement] }, '插件不追加任何消息')
+  assert.equal(injected(decision).length, 0)
+  assert.equal(__historyState().reason, 'no-new-input')
+  assert.equal(__historyState().inputVersion, 1, 'subagent-settled 不推进 inputVersion')
+  assert.equal(__historyState().injectedVersion, 1)
+  assert.equal(live(session).length, 1)
+  assert.equal(live(session)[0].seq, firstSeq, '旧块原位保留')
+  assert.equal(developerEvents(session).length, retiredAfterFirst, '不退休旧块')
+
+  // 仅 subagent-settled 的后续 turn 同样不产生新注入。
+  const laterSettlement = claimInput('subagent-settled', 'Background subagent agent-2 finished')
+  decision = await runStep({ handlers }, session, { turn: 3, stepNumber: 1, claimed: [laterSettlement] })
+  assert.equal(injected(decision).length, 0, '仅 subagent-settled 的后续 turn 不注入')
+  assert.equal(__historyState().reason, 'no-new-input')
+  assert.equal(__historyState().inputVersion, 1, '后续 turn 仍不推进 inputVersion')
+  assert.equal(__historyState().injectedVersion, 1)
+  assert.equal(live(session).length, 1)
+  assert.equal(live(session)[0].seq, firstSeq, '旧块仍原位保留')
+  assert.equal(developerEvents(session).length, retiredAfterFirst, '后续 turn 仍不退休')
+
+  // 同轮（同一批 claimed）先 subagent-settled 后 agent-teams：只有 agent-teams 计输入，仍恰好注入一次。
+  // 先写一条新流水，避免内容签名（unchanged-content）跳过注入——这里验证的是输入闸。
+  await call(tools, session, 'history_add', { text: '混合输入轮的新流水', time: '09:54:00' })
+  const mixedSettlement = claimInput('subagent-settled', 'Background subagent agent-3 finished')
+  const teamMessage = claimInput('agent-teams', '队友消息')
+  decision = await runStep({ handlers }, session, {
+    turn: 4,
+    stepNumber: 1,
+    claimed: [mixedSettlement, teamMessage],
+  })
+  assert.equal(injected(decision).length, 1, '同轮先 subagent-settled 后 agent-teams 仍触发一次注入')
+  assert.equal(__historyState().reason, 'injected')
+  state = __historyState()
+  assert.equal(state.inputVersion, 2, '只由 agent-teams 推进一个版本（subagent-settled 不计）')
+  assert.equal(state.injectedVersion, 2)
+  assert.equal(developerEvents(session).length, retiredAfterFirst + 1, '旧块退休一次')
+  assert.equal(live(session).length, 1, '表面仍恰 1 块')
+  assert.notEqual(live(session)[0].seq, firstSeq, '新块替换旧块')
+  await rm(root, { recursive: true, force: true })
+  ok('subagent-settled 不算输入：仅结算通知的 turn 不注入/不退休/版本不推进；同轮含 agent-teams 仍注入一次')
+}
+
+/* ---- 39. 0.8.1：同 turn 先 subagent-settled 后到 agent-teams 仍触发一次注入 ---- */
+
+{
+  const { root, tools, handlers } = await boot({}, { historiesInjection: { enabled: true } })
+  const session = fakeSession('session-subagent-settled-steps', root)
+  await call(tools, session, 'history_add', { text: '同轮两步的结算通知', time: '09:53:00' })
+  await runStep({ handlers }, session, { turn: 1, stepNumber: 1, claimed: [claimInput('user', '人类提问')] })
+  const firstSeq = live(session)[0].seq
+
+  const settlement = claimInput('subagent-settled', 'Background subagent agent-1 finished')
+  let decision = await runStep({ handlers }, session, {
+    turn: 2,
+    stepNumber: 1,
+    endTurn: false,
+    claimed: [settlement],
+  })
+  assert.equal(injected(decision).length, 0)
+  assert.equal(__historyState().reason, 'no-new-input')
+  assert.equal(__historyState().inputVersion, 1)
+  assert.equal(live(session).length, 1)
+  assert.equal(live(session)[0].seq, firstSeq)
+  const retiredBefore = developerEvents(session).length
+
+  // 先写一条新流水，避免内容签名（unchanged-content）跳过注入——这里验证的是输入闸。
+  await call(tools, session, 'history_add', { text: '同轮第 2 步前的新流水', time: '09:55:00' })
+  const teamMessage = claimInput('agent-teams', '同一 turn 后到的队友消息')
+  decision = await runStep({ handlers }, session, {
+    turn: 2,
+    stepNumber: 2,
+    turnStart: false,
+    endTurn: true,
+    claimed: [teamMessage],
+  })
+  assert.equal(injected(decision).length, 1, '同 turn 后到的 agent-teams 触发一次注入')
+  assert.equal(__historyState().reason, 'injected')
+  assert.equal(__historyState().inputVersion, 2)
+  assert.equal(__historyState().injectedVersion, 2)
+  assert.equal(developerEvents(session).length, retiredBefore + 1, '旧块在 step 内退休一次')
+  assert.equal(live(session).length, 1)
+  await rm(root, { recursive: true, force: true })
+  ok('同 turn 先 subagent-settled 后到 agent-teams：第 1 步 no-new-input，第 2 步注入一次并退休旧块')
 }
 
 console.log('\n' + passed.length + ' session-inject probes passed')

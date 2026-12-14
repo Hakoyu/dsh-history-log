@@ -8,8 +8,9 @@
  *
  *   - it is the same multi-day view `history_read` renders (byte-identical when
  *     both windows are configured alike), wrapped in one `<historylogs>` pair;
- *   - it starts with the injected preamble in the probe's language (zh here);
- *     the wording comes from the plugin's language pack and is not configurable;
+ *   - it starts with the injected preamble in the probe's language (zh here,
+ *     driven by the fake host locale preference); the wording comes from the
+ *     plugin's language pack and follows the host, with no config key;
  *   - config tolerance (`entries`/`days`/`maxChars`), cache refresh on
  *     `history_add` and on external writes, EWORKSPACE / ENOTDIR skips;
  *   - the `/history-log/api` document only carries the four historiesInjection keys.
@@ -24,6 +25,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { __historyState, __resetState, __stateSizes, apply } from '../index.js'
+import { withHostLocale } from './support/locale.mjs'
 
 const TOOLS = ['history_add', 'history_read', 'history_list', 'history_status', 'history_search']
 const OPEN = '<historylogs>'
@@ -187,7 +189,8 @@ function fakeHost(root, options = {}) {
 async function boot(options = {}, config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'historiesInjection-'))
   const host = fakeHost(root, options)
-  apply(host.ctx, { language: 'zh', ...config })
+  withHostLocale(host.ctx, 'zh')
+  apply(host.ctx, config)
   return { root, ...host }
 }
 
@@ -328,8 +331,8 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 {
   const { root, tools, handlers, routes, warns, session } = await boot({}, {})
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort())
-  assert.deepEqual(handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event'],
-    '默认开启也挂 pre-step + session/event（退休旧块）')
+  assert.deepEqual(handlers.map((entry) => entry.name), ['agent/pre-step', 'session/event', 'settings/document-updated', 'app-boot/config-reload'],
+    '默认开启也挂 pre-step + session/event（退休旧块）+ 宿主语言跟随监听')
   assert.equal(handlers[0].options?.global, true)
   assert.equal(handlers[1].options?.global, true)
   assert.equal(routes.length, 1, '配置端点默认注册')
@@ -461,7 +464,7 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
       bogus: 1,
     },
   })
-  assert.equal(handlers.length, 2, '非法 enabled 仍注册 pre-step + session/event（只诊断，不写事件）')
+  assert.equal(handlers.length, 4, '非法 enabled 仍注册 pre-step + session/event（只诊断，不写事件）+ 语言跟随监听')
   assert.deepEqual([...tools.keys()].sort(), [...TOOLS].sort())
   const text = warns.join(' | ')
   for (const needle of ['historiesInjection.enabled', '未知配置项', 'order', 'historiesInjection.entries', 'historiesInjection.days', 'historiesInjection.maxChars']) {

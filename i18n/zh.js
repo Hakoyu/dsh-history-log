@@ -5,8 +5,7 @@
  * 渲染、配置警告、日志行、注入块前言。占位符统一写成 {name}，由
  * createTranslator() 的 t(key, params) 插值。
  *
- * 这里的文案与 0.7.2 之前的 index.js 内联中文逐字一致（除新增 language 相关
- * 的键），因此 language: zh 时行为与旧版完全等价。
+ * 这里的文案与 0.7.2 之前的 index.js 内联中文逐字一致。
  */
 
 export default {
@@ -82,7 +81,6 @@ export default {
   'error.config.empty': '{label} 不能为空',
   'error.config.timezone': 'timezone 无效：{zone}（请用 IANA 名称，例如 Asia/Shanghai）',
   'error.config.timeFormat': 'timeFormat 无效：{format}（只支持 HH/MM/SS 三个占位）',
-  'error.config.language': 'language 应为 auto/zh/en（收到 {value}）',
   'error.config.searchObject': 'search 应为对象（limit/days/maxLines）',
   'error.config.historiesObject': 'historiesInjection 应为对象（enabled/entries/days/maxChars）',
   'error.config.unknownKeys': '{section} 下有未知配置项：{keys}',
@@ -156,7 +154,6 @@ export default {
   'warn.injection.enabledNotBoolean': 'history-log: historiesInjection.enabled 应为 true/false（收到 {value}），已回退默认值 {default}（{state}）',
   'warn.timezone': 'history-log: 时区无效（{zone}），已回退系统时区 {fallback}；请用 IANA 名称，例如 Asia/Shanghai',
   'warn.timeFormat': 'history-log: timeFormat 无效（{value}），已回退默认 {default}；只支持 HH/MM/SS 三个占位，分隔符用 : . - _ / 或空格',
-  'warn.language': 'history-log: language 无效（{value}），已回退 {fallback}；可用值：auto/zh/en',
   'warn.workspaceNotDir': 'history-log: 工作区不是目录（{target}），已跳过历史注入',
   'warn.workspaceUnavailable': 'history-log: 工作区不可用（{target}：{reason}），已跳过历史注入',
   'warn.dirOutside': 'history-log: 日志目录在会话工作区之外（{dir}），已跳过历史注入',

@@ -13,9 +13,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../index.js'
+import { withHostLocale } from './support/locale.mjs'
 
-// 文案随 language 变化（默认 en）；本探针的断言写的是中文文案，因此显式钉住 zh。
-const applyZh = (ctx, config = {}) => apply(ctx, { language: 'zh', ...config })
+// 输出语言跟随宿主 locale 设置；本探针的断言写的是中文文案，因此夹具钉住 zh。
+const applyZh = (ctx, config = {}) => {
+  withHostLocale(ctx, 'zh')
+  return apply(ctx, config)
+}
 
 function fakeHost(root, options = {}) {
   const tools = new Map()
@@ -326,8 +330,8 @@ console.log('schema: 5 tools declare no workspace parameter')
 
 /* 0. the skill rules ship in the history_add description; nothing touches systemPrompt */
 assert.equal(contexts.length, 0, '默认不再向 systemPrompt 注册任何上下文')
-assert.deepEqual(handlers.map((item) => item.name), ['agent/pre-step', 'session/event'],
-  '默认开启也挂 pre-step（有新输入才注入）+ session/event（退休旧块）')
+assert.deepEqual(handlers.map((item) => item.name), ['agent/pre-step', 'session/event', 'settings/document-updated', 'app-boot/config-reload'],
+  '默认开启也挂 pre-step（有新输入才注入）+ session/event（退休旧块）+ 宿主语言跟随监听')
 assert.equal(handlers[0].options?.global, true)
 const addDescription = tools.get('history_add').description ?? ''
 assert.match(addDescription, /history_add|每个用户回合至少调用一次/)
@@ -514,8 +518,8 @@ console.log('containment:', value.error.message)
 /* 19. switches: historiesInjection.enabled:false still registers the listener (writing nothing), guard:false accepts a secret */
 const off = fakeHost(root)
 applyZh(off.ctx, { historiesInjection: { enabled: false }, guard: false })
-assert.deepEqual(off.handlers.map((item) => item.name), ['agent/pre-step', 'session/event'],
-  '关闭注入也要挂 pre-step（只诊断，不写事件）+ session/event（退休旧块）')
+assert.deepEqual(off.handlers.map((item) => item.name), ['agent/pre-step', 'session/event', 'settings/document-updated', 'app-boot/config-reload'],
+  '关闭注入也要挂 pre-step（只诊断，不写事件）+ session/event（退休旧块）+ 宿主语言跟随监听')
 assert.equal(off.contexts.length, 0)
 value = await off.tools.get('history_add').execute({ text: '配置 password: hunter2xyz' }, exec)
 assert.equal(value.ok, true)
@@ -724,8 +728,8 @@ console.log('explicit date: single-day shape kept')
   applyZh(withPrompt.ctx, { historiesInjection: { enabled: true } })
   assert.equal(withPrompt.tools.size, 5)
   assert.equal(withPrompt.contexts.length, 0, '即使宿主提供 systemPrompt，也不再注册上下文')
-  assert.deepEqual(withPrompt.handlers.map((item) => item.name), ['agent/pre-step', 'session/event'],
-    '启用后：注入监听 + 退休监听各一个')
+  assert.deepEqual(withPrompt.handlers.map((item) => item.name), ['agent/pre-step', 'session/event', 'settings/document-updated', 'app-boot/config-reload'],
+    '启用后：注入监听 + 退休监听各一个 + 宿主语言跟随监听')
   assert.equal(withPrompt.handlers[0].options?.global, true)
   assert.equal(withPrompt.handlers[1].options?.global, true)
   assert.equal(await injected(withPrompt.handlers, { id: 'bad' }), '', '会话不可写时不注入也不抛错')

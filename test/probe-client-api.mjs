@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { loadAppModules } from './support/app-modules.mjs'
+import { localeSettings } from './support/locale.mjs'
 
 /** Plugin root, i.e. the directory that holds client.js / index.js. */
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -62,6 +63,9 @@ services.configEditor = {
 services.sessions = {
   get: (id) => (id === 'session-api' ? { id, header: { cwd: root } } : null),
 }
+// 0.10.0：输出语言来自宿主 settings 的 locale.preference；profile 里仍保留旧
+// language 键，用来验证读取忽略、保存清理。
+services.settings = localeSettings('zh')
 // index.js 只在宿主提供 ctx.inject 时挂端点（没有 ctx.webServer 直读兜底）。
 services.webServer = {
   register(definition) {
@@ -84,7 +88,8 @@ const ctx = {
     return () => {}
   },
 }
-plugin.apply(ctx, { language: 'zh' })
+plugin.apply(ctx, { language: 'fr' })
+check('legacy config.language is ignored silently (no warning, language from the host)', warnings.length === 0, warnings.join(' | '))
 check('plugin registered one config route', routes.length === 1 && routes[0].path === '/history-log/api', String(routes[0]?.path))
 const handler = routes[0]?.handler
 
@@ -168,6 +173,8 @@ check('the document has no policy block any more', !('policy' in document), Obje
 check('historiesInjection carries exactly the four live keys', JSON.stringify(Object.keys(document.historiesInjection).sort()) === '["days","enabled","entries","maxChars"]', Object.keys(document.historiesInjection).join(','))
 check('historiesInjection no longer carries header/tail/order/side', ['header', 'tail', 'order', 'side'].every((key) => !(key in document.historiesInjection)), Object.keys(document.historiesInjection).join(','))
 check('the GET body envelope did not leak into the document', !('ok' in document) && !('settings' in document), Object.keys(document).join(','))
+check('GET no longer returns the removed language key (even when the profile still carries it)', !('language' in document), Object.keys(document).join(','))
+check('the profile fixture still carries the legacy language key', 'language' in profileConfig && profileConfig.language === 'zh', JSON.stringify(profileConfig.language))
 const covered = client.__test.FIELDS.filter((field) => {
   const value = client.__test.fieldValue(document, field)
   return value !== undefined && value !== null
@@ -176,6 +183,8 @@ check('every editable field resolves out of the live document', covered.length =
 
 /* --------------------------------------------------------------- 2. POST write */
 const draft = JSON.parse(JSON.stringify(document))
+// 旧客户端可能仍把 language 字段随文档 POST 回来：服务端必须忽略它并照常保存。
+draft.language = 'fr'
 client.__test.writePath(draft, ['historiesInjection', 'enabled'], true)
 client.__test.writePath(draft, ['historiesInjection', 'maxChars'], 2500)
 client.__test.writePath(draft, ['timeFormat'], 'HH:MM')
@@ -184,6 +193,8 @@ check('POST reached the profile editor exactly once', edits === 1, String(edits)
 check('the write is reflected in the answer', written.historiesInjection.enabled === true && written.historiesInjection.maxChars === 2500, JSON.stringify(written.historiesInjection.maxChars))
 check('the time format was persisted', written.timeFormat === 'HH:MM')
 check('untouched fields survived the merge', written.historiesInjection.entries === 10 && written.historiesInjection.days === 7 && written.dir === '.historylogs' && written.guard === true)
+check('a POSTed legacy language is ignored and not echoed back', !('language' in written), Object.keys(written).join(','))
+check('saving removes the legacy language key from the profile', !('language' in profileConfig), Object.keys(profileConfig).join(','))
 check('the POST asked for JSON', String(lastRequest.init.headers['content-type']) === 'application/json')
 
 /* ------------------------------------------------------ 3. rejected writes */

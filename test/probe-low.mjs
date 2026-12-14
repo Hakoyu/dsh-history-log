@@ -17,6 +17,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { __stateSizes, apply } from '../index.js'
+import { withHostLocale } from './support/locale.mjs'
 
 function fakeHost(root) {
   const tools = new Map()
@@ -53,7 +54,8 @@ const exec = { agent: { id: 'agent-low', session: 'session-low' } }
 async function boot(config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-low-'))
   const { ctx, tools } = fakeHost(root)
-  apply(ctx, { language: 'zh', timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
+  withHostLocale(ctx, 'zh')
+  apply(ctx, { timezone: 'Asia/Shanghai', timeFormat: 'HH:MM:SS', ...config })
   return { root, tools }
 }
 
@@ -156,8 +158,9 @@ const ctx = {
   tools: { register(definition) { tools.set(definition.name, definition); return () => {} } },
   workingDirectory: { async ensure() { return root }, get() { return root } },
   systemPrompt: { context() { return () => {} } },
+  get: (name) => (name === 'settings' ? { describe: () => [{ ns: 'locale', value: { preference: 'zh' } }] } : undefined),
 }
-apply(ctx, { language: 'zh' })
+apply(ctx, {})
 const exec = { agent: { id: 'child', session: 'child' } }
 for (let index = 1; index <= Number(count); index += 1) {
   const value = await tools.get('history_add').execute({ text: tag + '-' + index }, exec)

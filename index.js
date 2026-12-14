@@ -36,7 +36,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
-import { createTranslator, DEFAULT_LANGUAGE, normalizeLanguage, resolveLanguage } from './i18n/index.js'
+import { createTranslator, resolveHostLanguage } from './i18n/index.js'
 
 export const name = 'dsh-history-log'
 
@@ -86,7 +86,7 @@ const DEFAULTS = {
    * 只有出现新的真实输入（见 INPUT_KINDS）时，才在该回合第一个 `agent/pre-step`
    * 注入一条插件消息；旧块在同一 step 里用空 `developer/message` 退休，
    * 表面上始终只有一份活块。`entries`/`days`/`maxChars` 决定渲染的多日视图，
-   * 外围前言由 i18n 语言包生成（`inject.prefix`），随 language 设置（默认英文）。
+   * 外围前言由 i18n 语言包生成（`inject.prefix`），随 DSH 宿主语言设置。
    * 关掉后只退休旧块、不再注入。 */
   historiesInjectionEnabled: true,
   historiesInjectionEntries: 10,
@@ -102,8 +102,9 @@ const HISTORIES_INJECTION_KEYS = ['enabled', 'entries', 'days', 'maxChars']
 /**
  * Preamble of every injected block (mirrors mnemon's style: uppercase label, a
  * short parenthetical, then one sentence of framing). The text comes from the
- * `inject.prefix` bundle key, so it follows `language` (English by default);
- * it stays fixed for a given language, which keeps the prompt cache warm.
+ * `inject.prefix` bundle key, so it follows the DSH host language (en when
+ * the host has no preference we can read); it stays fixed for a given
+ * language, which keeps the prompt cache warm.
  */
 
 /** `source.form` of a live block (also how `liveInjections` recognises it). */
@@ -341,29 +342,21 @@ function readHistoriesInjection(config, warnings, t) {
  * Normalize the patch config. A broken `timezone`/`timeFormat` must not stop
  * the plugin from loading: fall back to the system zone / `HH:MM:SS`, and
  * report each fallback through `settings.warnings` (logged by `apply`).
- * `language` is normalized first because the fallback notes themselves must
- * already speak the selected language.
- * @returns {object} the normalized settings, including `language` (the config
- *   value the panel reads/writes), `locale` (the bundle actually used), the
- *   translator `t`, and the fallback notes in `warnings`
+ * The output language follows the DSH host language (see
+ * `resolveHostLanguage`); a legacy `config.language` is ignored silently.
+ * @param {object} config raw plugin config
+ * @param {object} [ctx] plugin context, used for the optional host services
+ * @returns {object} the normalized settings, including `locale` (the bundle
+ *   actually used, read-only diagnostics), the translator `t`, and the
+ *   fallback notes in `warnings`
  */
-function readConfig(config = {}) {
-  // `language` is resolved before anything can warn: the warnings themselves
-  // must already speak the selected language. An invalid value falls back to
-  // the documented default (`en`) and is reported once, in that language.
-  const requestedLanguage = normalizeLanguage(config.language)
-  const language = requestedLanguage ?? DEFAULT_LANGUAGE
-  const locale = resolveLanguage(language)
+function readConfig(config = {}, ctx = undefined) {
+  // The host language is resolved before anything can warn, so the fallback
+  // notes already speak the selected language; legacy `config.language` is
+  // deliberately ignored (no warning, no effect).
+  const locale = resolveHostLanguage(ctx)
   const t = createTranslator(locale)
   const warnings = []
-  if (requestedLanguage === null) {
-    warnings.push(
-      t('warn.language', {
-        value: describeConfigValue(config.language, t),
-        fallback: DEFAULT_LANGUAGE,
-      }),
-    )
-  }
   let timezone = String(config.timezone ?? DEFAULTS.timezone).trim() || DEFAULTS.timezone
   let formatter = makeZoneFormatter(timezone)
   if (formatter === null) {
@@ -381,9 +374,8 @@ function readConfig(config = {}) {
   return {
     workspace: typeof config.workspace === 'string' ? config.workspace.trim() : DEFAULTS.workspace,
     dir: String(config.dir ?? DEFAULTS.dir).trim() || DEFAULTS.dir,
-    // `language` is what the panel reads/writes; `locale` is the bundle that is
-    // actually used, and `t` is the translator bound to it.
-    language,
+    // `locale` is the bundle that is actually used (read-only diagnostics);
+    // `t` is the translator bound to it and is replaced on host-language changes.
     locale,
     t,
     timezone,
@@ -1768,15 +1760,17 @@ const lastInput = {
  * 输入白名单：只有这些 `source.kind` 的 `user/message` 才算「有新输入」。
  * 来源是本机真实会话日志实测（EVIDENCE-07 §1.5/§1.7）：`agent-teams` / `tool-jobs`
  * 等第三方插件 kind 只在真实日志里可见，不能只按第一方声明写。
+ * 0.8.1 起 `subagent-settled`（后台/子代理结算通知）不再算新输入：AgentTeams 成员
+ * 结束时宿主先发 `agent-teams`，随后后台子代理结算又发 `subagent-settled` 通知；
+ * 后者只开启模型 step，不应触发历史日志注入（仅含它的 turn 走 `no-new-input`）。
  * 明确排除：`dsh-history-log`（自己的注入）、`dsh-mnemon`（上下文 recall，
  * 注意不是 `mnemon`）、`time-context` / `runtime-context` / `agent-instructions` /
  * `skill-catalog` / `spine-checkpoint` / `ptc-mode` / `dsh-rewind` /
- * `model-selection` / `compact-checkpoint`。
+ * `model-selection` / `compact-checkpoint`、`subagent-settled`（结算通知）。
  */
 const INPUT_KINDS = new Set([
   'user', // 人类提问（user-rpc 也落在 kind:'user'）
   'agent-teams', // 队友消息
-  'subagent-settled', // 子代理结束
   'tool-jobs', // 后台任务通知
   'agent-message', // 其它 agent 的 relay
   'schedule', // 定时任务触发
@@ -2824,7 +2818,6 @@ function configDocument(settings) {
     },
     workspace: settings.workspace,
     dir: settings.dir,
-    language: settings.language,
     timezone: settings.timezone,
     timeFormat: settings.timeFormat.text,
     maxChars: settings.maxChars,
@@ -2881,13 +2874,8 @@ function readConfigPatch(input, t) {
   const patch = {}
   if (Object.hasOwn(input, 'workspace')) patch.workspace = text(input.workspace, 'workspace', true)
   if (Object.hasOwn(input, 'dir')) patch.dir = text(input.dir, 'dir')
-  if (Object.hasOwn(input, 'language')) {
-    const normalized = normalizeLanguage(input.language)
-    if (normalized === null) {
-      throw new Error(t('error.config.language', { value: describeConfigValue(input.language, t) }))
-    }
-    patch.language = normalized
-  }
+  // A legacy `language` key is ignored like any other unknown top-level key
+  // (not validated, not saved); the output follows the host language now.
   if (Object.hasOwn(input, 'timezone')) {
     const zone = text(input.timezone, 'timezone')
     if (makeZoneFormatter(zone) === null) {
@@ -3052,7 +3040,7 @@ function createConfigHandler(ctx, settings, log) {
         const { entry } = configEntryOf(ctx)
         if (!entry) return settings
         try {
-          return readConfig(entry.options?.config ?? {})
+          return readConfig(entry.options?.config ?? {}, ctx)
         } catch {
           return settings
         }
@@ -3131,6 +3119,9 @@ function createConfigHandler(ctx, settings, log) {
             delete next.historys
           }
           if (patch.search) next.search = { ...(current?.search ?? {}), ...patch.search }
+          // 0.10.0 起输出跟随 DSH 宿主语言：旧配置里的 language 键不再生效，
+          // 下次保存任意设置时顺手从 profile 里清掉（不在 apply 时改 profile）。
+          delete next.language
           written = next
           return next
         })
@@ -3139,7 +3130,7 @@ function createConfigHandler(ctx, settings, log) {
         const status = /not volatile|overridden by a home patch|overlay/i.test(message) ? 409 : 400
         return send(status, { ok: false, error: t('error.http.writeFailed', { reason: message }) })
       }
-      const document = configDocument(readConfig(written ?? {}))
+      const document = configDocument(readConfig(written ?? {}, ctx))
       return send(200, { ...document, ok: true, settings: document })
     } catch (error) {
       log.warn?.(t('warn.configRouteError', { reason: error?.message ?? error }))
@@ -3363,7 +3354,7 @@ function paintStatus(value, settings) {
 
 export function apply(ctx, config = {}) {
   const log = typeof ctx.logger === 'function' ? ctx.logger(name) : (ctx.logger ?? console)
-  const settings = readConfig(config)
+  const settings = readConfig(config, ctx)
   // A broken config degrades to the defaults instead of killing the plugin;
   // the caller still gets told, once per fallback.
   for (const warning of settings.warnings) {
@@ -3373,7 +3364,8 @@ export function apply(ctx, config = {}) {
   let preStepRegistered = false
   let routeReady = false
 
-  const tools = [
+  const TOOL_COUNT = 5
+  const buildTools = () => [
     {
       name: 'history_add',
       description: settings.t('tool.history_add.description', {
@@ -3523,19 +3515,57 @@ export function apply(ctx, config = {}) {
   // 两层都调用同一个 `subagentBlocked(agent, settings)`，不复制第二套规则，避免漂移。
   const toolWhen = (context) => !subagentBlocked(context?.agent, settings)
 
-  for (const definition of tools) {
-    const execute = definition.execute
-    const guarded = {
-      ...definition,
-      async execute(args = {}, exec) {
-        if (subagentBlocked(exec?.agent, settings)) return subagentDenied(definition.name, settings.t)
-        return execute(args, exec)
-      },
+  /** Disposers of the five currently registered tools (rebuilt on language changes). */
+  const toolDisposers = []
+  const disposeTools = () => {
+    for (const dispose of toolDisposers.splice(0)) {
+      try {
+        if (typeof dispose === 'function') dispose()
+      } catch {
+        /* the host already dropped the registration */
+      }
     }
-    ctx.effect(
-      () => ctx.tools.register(guarded, { when: toolWhen }),
-      `dsh-history-log: ${definition.name} tool`,
-    )
+  }
+  const registerTools = () => {
+    for (const definition of buildTools()) {
+      const execute = definition.execute
+      const guarded = {
+        ...definition,
+        async execute(args = {}, exec) {
+          if (subagentBlocked(exec?.agent, settings)) return subagentDenied(definition.name, settings.t)
+          return execute(args, exec)
+        },
+      }
+      const dispose = ctx.tools.register(guarded, { when: toolWhen })
+      if (typeof dispose === 'function') toolDisposers.push(dispose)
+    }
+  }
+  // One effect owns the whole tool set: a hot language switch disposes and
+  // re-registers the five tools (new description/parameter strings) while the
+  // plugin stays loaded, and plugin unload still disposes whatever is current
+  // (the effect's cleanup calls disposeTools, which is empty after an unload).
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => {
+      registerTools()
+      return disposeTools
+    }, 'dsh-history-log: tools')
+  } else {
+    registerTools()
+  }
+
+  /**
+   * Re-read the DSH host language and switch the runtime translator and the
+   * five tool definitions when it changed. The same language is a no-op, so
+   * both host events can fire freely without churn.
+   */
+  const refreshLanguage = () => {
+    const next = resolveHostLanguage(ctx)
+    if (next === settings.locale) return false
+    settings.locale = next
+    settings.t = createTranslator(next)
+    disposeTools()
+    registerTools()
+    return true
   }
 
   /**
@@ -3661,8 +3691,52 @@ export function apply(ctx, config = {}) {
   // No `systemPrompt` dependency and no request rewriting: the block rides the
   // step's own message list (`agent/pre-step` → `decision.messages`), and the
   // retirement rides `session/event` → `queueMicrotask` → `developer/message`.
+  /**
+   * Follow host language changes (0.10.0): `settings/document-updated` for the
+   * `locale` namespace, plus `app-boot/config-reload` as the fallback for hosts
+   * that reconcile profile patches without/ before the settings event. Both
+   * only re-read the preference via `refreshLanguage()`, which no-ops when the
+   * language is unchanged. Listeners are owned by one effect so plugin unload
+   * removes them together with the tools.
+   */
+  const contributeLanguageFollow = () => {
+    if (typeof ctx.on !== 'function' || typeof ctx.effect !== 'function') return false
+    try {
+      ctx.effect(() => {
+        const stops = []
+        const listen = (event, handler) => {
+          try {
+            const stop = ctx.on(event, handler)
+            if (typeof stop === 'function') stops.push(stop)
+          } catch {
+            /* an older host may not know one of the events */
+          }
+        }
+        listen('settings/document-updated', (namespace) => {
+          if (namespace === 'locale') refreshLanguage()
+        })
+        listen('app-boot/config-reload', () => {
+          refreshLanguage()
+        })
+        return () => {
+          for (const stop of stops.splice(0)) {
+            try {
+              stop()
+            } catch {
+              /* the host already dropped the listener */
+            }
+          }
+        }
+      }, 'dsh-history-log: language follow')
+      return true
+    } catch {
+      return false
+    }
+  }
+
   preStepRegistered = contributePreStep()
   const retireRegistered = contributeSessionEvents()
+  contributeLanguageFollow()
 
   // `webServer` is an optional service. A bare `ctx.webServer` read throws
   // ("cannot get property without inject") on cordis, so the optional-dependency
@@ -3692,7 +3766,7 @@ export function apply(ctx, config = {}) {
         : settings.t('log.note.injectOff')
   log.info?.(
     settings.t('log.registered', {
-      count: tools.length,
+      count: TOOL_COUNT,
       dir: settings.dir,
       format: settings.timeFormat.text,
       timezone: settings.timezone,

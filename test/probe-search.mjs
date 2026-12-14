@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../index.js'
+import { withHostLocale } from './support/locale.mjs'
 
 const DSH_HOME = await mkdtemp(join(tmpdir(), 'history-search-home-'))
 const previousHome = process.env.DSH_HOME
@@ -67,7 +68,8 @@ async function boot(config = {}) {
   const root = await mkdtemp(join(tmpdir(), 'history-search-'))
   roots.push(root)
   const host = fakeHost(root)
-  apply(host.ctx, { language: 'zh', ...config })
+  withHostLocale(host.ctx, 'zh')
+  apply(host.ctx, config)
   return { root, ...host }
 }
 

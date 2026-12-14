@@ -1,9 +1,9 @@
 // dsh-history-log — Web UI half: the "历史日志" section of the DSH settings panel.
 //
 // One seat (`settings.section`) adds the sidebar row whose body edits this
-// plugin's config: the output language (`language`, default `en`), the automatic
-// `<historylogs>` injection, the clock format and the read-back range of
-// `history_read`.
+// plugin's config: the automatic `<historylogs>` injection, the clock format
+// and the read-back range of `history_read`. The plugin output follows the
+// DSH host language; there is no language config (removed in 0.10.0).
 //
 // Reads/writes use the Host settings service when it serves a decoded namespace
 // of this plugin (writes go through `form.mutate(...)`, so the Host keeps
@@ -51,12 +51,7 @@ window.__ModuleLoader__.load({
       '历史日志': 'History Log',
       '把 .historylogs 流水注入到本轮请求的最新位置，并控制 history_read 的读取范围。': 'Injects the .historylogs log at the newest position of the current request and controls what history_read returns.',
 
-      '通用': 'General',
-      '语言': 'Language',
-      '默认 en。auto 跟随系统语言（zh* 为中文，其余为英文），zh / en 固定为中文 / 英文；只影响插件自身的输出（工具描述、注入前言、错误与渲染），本面板跟随宿主界面语言。': 'Defaults to en. auto follows the system language (zh* is Chinese, anything else English); zh / en force Chinese / English. Only affects the plugin output (tool descriptions, injection preamble, errors and rendering); this panel follows the Host interface language.',
-      '只能是 auto / zh / en': 'Must be auto / zh / en',
-
-      '自动历史注入': 'Automatic injection',
+      '自动历史注入': 'Automatic history injection',
       '启用自动注入': 'Enable automatic injection',
       '默认开启。每个用户轮次（turn）把最近的流水渲染成 <historylogs> 段，作为一条 user 消息注入到本轮请求的最新位置（宿主以 append 落盘，界面可见「上下文注入」）；上一份在同一个模型步骤内以空 developer 节点退休（replace 旧节点，不留旧内容、不占上下文）；同一轮输入未变时不重复注入；关闭开关或没有可渲染内容时不注入，但会把旧块退休清空；子代理不注入。': 'On by default: for each user turn the recent entries are rendered as one <historylogs> user message at the newest position of the request for the current turn (the host appends it, so the UI shows a context injection); the previous block is retired inside the same model step as an empty developer node (replace, no stale content and no wire message); no repeat injection while the turn input is unchanged; disabling injection or an empty render injects nothing but still retires the old block; subagents are skipped.',
       '注入条数': 'Entries per injection',
@@ -66,7 +61,8 @@ window.__ModuleLoader__.load({
       '注入字符上限': 'Injection length limit',
       '整段 <historylogs> 的字符上限，200–20000。': 'Character limit for the whole <historylogs> block, 200–20000.',
 
-      '流水读取': 'Reading the log',
+      '流水读取': 'Records and reading',
+      '安全与访问': 'Security and access',
       '单条显示上限': 'Read display limit',
       'history_read 每条显示前多少字（多出的写成 “…(剩余 n 字)”）；写入不截断，full:true 返回全文。': 'How many characters per line history_read shows (the rest becomes “…(剩余 n 字)”); writes are never truncated and full:true returns the whole text.',
       '流水目录': 'Log directory',
@@ -139,7 +135,7 @@ window.__ModuleLoader__.load({
       } catch {
         /* fall through */
       }
-      // 默认 en：宿主界面语言不可得时按 language 的默认口径回退（PLAN-09）。
+      // 默认 en：宿主界面语言不可得时回退英文（PLAN-09）。
       return 'en'
     }
 
@@ -158,31 +154,55 @@ window.__ModuleLoader__.load({
 
     /* ------------------------------------------------------------ styles */
 
+    // Settings-sidebar icon: the shell only has built-in icons, so the row is
+    // marked by its label and the glyph is drawn as a currentColor mask
+    // (Lucide history). The CSS lives in the single plugin style tag below.
+    const NAV_ICON_MARKER = 'data-dsh-history-log-settings-nav'
+    const NAV_ICON_LABELS = ['历史日志', 'History Log']
+    const NAV_ICON_SVG = "%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8'/%3E%3Cpath d='M3 3v5h5'/%3E%3Cpath d='M12 7v5l4 2'/%3E%3C/svg%3E"
+
     const CSS = [
-      '.hl-section{display:flex;flex-direction:column;gap:14px;max-width:760px;color:var(--dsw-alias-label-primary)}',
-      '.hl-heading{margin:0;font-size:18px;font-weight:600;line-height:26px}',
-      '.hl-intro{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary)}',
-      '.hl-group{display:flex;flex-direction:column;border-top:.5px solid var(--dsw-alias-border-l2)}',
-      '.hl-groupTitle{margin:16px 0 0;font-size:13px;font-weight:600;line-height:20px;color:var(--dsw-alias-label-secondary)}',
-      '.hl-row{display:grid;grid-template-columns:minmax(0,1fr) 236px;gap:20px;align-items:center;padding:14px 0;border-bottom:.5px solid var(--dsw-alias-border-l2)}',
+      '.hl-section{display:flex;flex-direction:column;gap:18px;max-width:880px;padding-bottom:40px;color:var(--dsw-alias-label-primary)}',
+      '.hl-heading{margin:0;font-size:21px;font-weight:650;line-height:1.35;letter-spacing:-0.01em}',
+      '.hl-intro{margin:6px 0 0;font-size:13px;line-height:1.65;color:var(--dsw-alias-label-secondary)}',
+      '.hl-card{display:grid;gap:14px;padding:18px 20px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-2);transition:border-color .15s ease}',
+      '.hl-card:hover{border-color:var(--dsw-alias-border-l3)}',
+      '.hl-cardHeader{display:flex;align-items:center;justify-content:space-between;gap:10px}',
+      '.hl-cardTitle{margin:0;font-size:15px;font-weight:600;line-height:1.4;letter-spacing:-0.01em}',
+      '.hl-row{display:grid;grid-template-columns:minmax(0,1fr) 236px;gap:16px;align-items:center;padding:8px 10px;margin:0 -10px;border-radius:10px;transition:background .15s ease}',
+      '.hl-row:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.hl-rowToggle{display:flex;align-items:center;justify-content:space-between;gap:16px}',
+      '.hl-rowToggle .hl-rowText{flex:1 1 auto;min-width:0}',
+      '.hl-rowToggle .hl-control{flex:0 0 auto}',
       '.hl-rowText{min-width:0}',
-      '.hl-label{font-size:14px;line-height:20px}',
-      '.hl-hint{margin-top:4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+      '.hl-label{font-size:13px;font-weight:500;line-height:1.45}',
+      '.hl-hint{margin-top:3px;font-size:12px;line-height:1.55;font-weight:400;color:var(--dsw-alias-label-tertiary)}',
       '.hl-control{display:flex;flex-direction:column;align-items:stretch;gap:4px;min-width:0}',
       '.hl-controlEnd{align-items:flex-end}',
       '.hl-controlWide{display:flex;flex-direction:column;align-items:stretch;gap:4px;min-width:0}',
-      '.hl-input{width:100%}',
+      '.hl-input{width:100%;box-sizing:border-box;font-size:13px;border-radius:var(--dsw-radius-md);border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);padding:8px 11px;transition:border-color .15s ease,box-shadow .15s ease}',
+      // The Host Input atom wraps <input> in a span and gives that span our className,
+      // so the wrapper gets the reference frame here and the inner field is reset.
+      '.hl-row .hl-input{display:flex;align-items:center;width:100%;height:auto;box-sizing:border-box;font-size:13px;border-radius:var(--dsw-radius-md);border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);padding:8px 11px}',
+      '.hl-input:hover{border-color:var(--dsw-alias-border-l3)}',
+      '.hl-input:focus-within{border-color:var(--dsw-alias-label-secondary);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-label-primary) 18%,transparent)}',
+      '.hl-input:focus{border-color:var(--dsw-alias-label-secondary);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-label-primary) 18%,transparent);outline:none}',
+      '.hl-input input{min-width:0;width:100%;padding:0;border:0;outline:none;background:transparent;font-size:13px;line-height:1.4;color:var(--dsw-alias-label-primary)}',
       '.hl-invalid{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}',
-      '.hl-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-top:2px}',
-      '.hl-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+      '.hl-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:2px}',
+      '.hl-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);animation:hl-fade .18s ease}',
       '.hl-status[data-tone="success"]{color:var(--dsw-alias-state-success-primary)}',
       '.hl-status[data-tone="error"]{color:var(--dsw-alias-state-error-primary)}',
-      '.hl-banner{display:flex;flex-direction:column;gap:6px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-settings-card-fill);padding:12px 14px}',
-      '.hl-bannerTitle{font-size:13px;font-weight:600;line-height:20px;color:var(--dsw-alias-state-error-primary)}',
-      '.hl-bannerBody{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;overflow-wrap:anywhere}',
+      '.hl-banner{display:flex;flex-direction:column;gap:6px;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-2);padding:16px 18px}',
+      '.hl-bannerTitle{font-size:14px;font-weight:600;line-height:20px;color:var(--dsw-alias-state-error-primary)}',
+      '.hl-bannerBody{margin:0;font-size:13px;line-height:1.55;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;overflow-wrap:anywhere}',
       '.hl-bannerActions{display:flex;gap:8px;padding-top:2px}',
-      '.hl-source{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-caption)}',
-      '.hl-loading{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary)}',
+      '.hl-source{margin:0;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-tertiary)}',
+      '.hl-loading{margin:0;font-size:13px;line-height:1.65;color:var(--dsw-alias-label-tertiary)}',
+      '@keyframes hl-fade{from{opacity:0}to{opacity:1}}',
+      '[' + NAV_ICON_MARKER + ']>svg:first-child,[' + NAV_ICON_MARKER + ']>span[aria-hidden="true"]:first-child{display:none!important}',
+      '[' + NAV_ICON_MARKER + ']{position:relative}',
+      '[' + NAV_ICON_MARKER + ']::before{content:"";display:inline-block;flex:none;width:16px;height:16px;background:currentColor;-webkit-mask:url("data:image/svg+xml,' + NAV_ICON_SVG + '") center / contain no-repeat;mask:url("data:image/svg+xml,' + NAV_ICON_SVG + '") center / contain no-repeat}',
     ].join('')
 
     const STYLE_TAG_ID = '@local/dsh-history-log/settings-section.css'
@@ -216,19 +236,6 @@ window.__ModuleLoader__.load({
     // document the Host/channel returns, so the shape stays the plugin's
     // (`historiesInjection.*` is the nested section config; the rest is flat).
     const FIELDS = [
-      {
-        id: 'language',
-        group: 'general',
-        path: ['language'],
-        kind: 'text',
-        fallback: 'en',
-        // 与 index.js 的 readConfig 同口径：只接受 auto / zh / en；非法值由服务端
-        // 回退 en 并 warn，这里先本地拦住，让用户在面板上就看到原因。
-        pattern: /^(auto|zh|en)$/,
-        invalidHint: '只能是 auto / zh / en',
-        label: '语言',
-        hint: '默认 en。auto 跟随系统语言（zh* 为中文，其余为英文），zh / en 固定为中文 / 英文；只影响插件自身的输出（工具描述、注入前言、错误与渲染），本面板跟随宿主界面语言。',
-      },
       {
         id: 'enabled',
         group: 'inject',
@@ -319,7 +326,7 @@ window.__ModuleLoader__.load({
       },
       {
         id: 'guard',
-        group: 'read',
+        group: 'access',
         path: ['guard'],
         kind: 'boolean',
         fallback: true,
@@ -328,7 +335,7 @@ window.__ModuleLoader__.load({
       },
       {
         id: 'allowSubagents',
-        group: 'read',
+        group: 'access',
         path: ['allowSubagents'],
         kind: 'boolean',
         fallback: false,
@@ -371,9 +378,9 @@ window.__ModuleLoader__.load({
     ]
 
     const GROUPS = [
-      { id: 'general', label: '通用' },
       { id: 'inject', label: '自动历史注入' },
       { id: 'read', label: '流水读取' },
+      { id: 'access', label: '安全与访问' },
       { id: 'search', label: '搜索' },
     ]
 
@@ -638,7 +645,7 @@ window.__ModuleLoader__.load({
       if (field.kind === 'boolean') {
         return h(
           'div',
-          { className: 'hl-row' },
+          { className: 'hl-row hl-rowToggle' },
           h('div', { className: 'hl-rowText' }, h('div', { className: 'hl-label' }, label), h('div', { className: 'hl-hint' }, hint)),
           h(
             'div',
@@ -947,8 +954,8 @@ window.__ModuleLoader__.load({
           children.push(
             h(
               'section',
-              { className: 'hl-group', key: `group-${group.id}` },
-              h('div', { className: 'hl-groupTitle' }, t(group.label)),
+              { className: 'hl-card', key: `group-${group.id}` },
+              h('div', { className: 'hl-cardHeader' }, h('h3', { className: 'hl-cardTitle' }, t(group.label))),
               ...rows.map((field) => h(FieldRow, {
                 key: field.id,
                 field,
@@ -987,6 +994,66 @@ window.__ModuleLoader__.load({
 
     /* ------------------------------------------------------------- apply */
 
+    /** Mark the settings-nav row whose label is ours so the CSS mask can draw the icon. */
+    function installNavIcon() {
+      if (typeof document === 'undefined' || document === null) return () => {}
+      let disposed = false
+      let frame = 0
+      let observer = null
+      const sync = () => {
+        frame = 0
+        if (disposed) return
+        if (typeof document.querySelectorAll !== 'function') return
+        const dialogs = document.querySelectorAll('[role="dialog"]')
+        if (!dialogs || dialogs.length === 0) return
+        for (const dialog of dialogs) {
+          if (dialog === null || dialog === undefined || typeof dialog.querySelectorAll !== 'function') continue
+          const buttons = dialog.querySelectorAll('nav button')
+          if (!buttons) continue
+          for (const button of buttons) {
+            if (button === null || button === undefined) continue
+            const text = typeof button.textContent === 'string' ? button.textContent.trim() : ''
+            const mine = NAV_ICON_LABELS.includes(text)
+            const marked = typeof button.hasAttribute === 'function' && button.hasAttribute(NAV_ICON_MARKER)
+            if (mine && !marked && typeof button.setAttribute === 'function') button.setAttribute(NAV_ICON_MARKER, '')
+            else if (!mine && marked && typeof button.removeAttribute === 'function') button.removeAttribute(NAV_ICON_MARKER)
+          }
+        }
+      }
+      const schedule = () => {
+        if (disposed || frame !== 0) return
+        if (typeof requestAnimationFrame === 'function') {
+          frame = requestAnimationFrame(() => { frame = 0; sync() })
+        } else {
+          sync()
+        }
+      }
+      sync()
+      if (typeof MutationObserver === 'function' && typeof document.body === 'object' && document.body !== null) {
+        try {
+          observer = new MutationObserver(schedule)
+          observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+        } catch {
+          observer = null
+        }
+      }
+      return () => {
+        disposed = true
+        if (frame !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame)
+        frame = 0
+        if (observer !== null && typeof observer.disconnect === 'function') observer.disconnect()
+        observer = null
+        if (typeof document.querySelectorAll === 'function') {
+          const marked = document.querySelectorAll('[' + NAV_ICON_MARKER + ']')
+          if (marked) {
+            for (const element of marked) {
+              if (element !== null && element !== undefined && typeof element.removeAttribute === 'function') element.removeAttribute(NAV_ICON_MARKER)
+            }
+          }
+        }
+      }
+    }
+
     const inject = ['slots']
 
     function pickForm(forms) {
@@ -1019,6 +1086,7 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       installStyles()
+      ctx.effect(() => installNavIcon(), 'history-log settings: nav icon')
       const localeFace = ctx.get('locale') ?? null
       const standalone = makeTranslator(localeFace)
 
@@ -1061,6 +1129,9 @@ window.__ModuleLoader__.load({
       FIELDS,
       GROUPS,
       TEXT,
+      installNavIcon,
+      NAV_ICON_MARKER,
+      NAV_ICON_LABELS,
       Section: HistoryLogSection,
       fieldValue,
       validateDraft,

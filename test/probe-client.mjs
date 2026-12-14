@@ -58,10 +58,15 @@ const requireStub = (specifier) => {
   throw new Error(`client.js required an unexpected module: ${specifier}`)
 }
 
-// --- fake DOM, only what installStyles() touches -----------------------------
+// --- fake DOM, only what installStyles() / installNavIcon() touch -------------
 const appended = []
 globalThis.document = {
-  querySelector: () => null,
+  activeElement: null,
+  querySelector: (selector) => {
+    const match = /style\[data-plugin-css="([^"]+)"\]/.exec(selector)
+    if (match === null) return null
+    return appended.find((node) => node.dataset?.pluginCss === match[1]) ?? null
+  },
   createElement: () => ({ dataset: {}, textContent: '' }),
   head: { appendChild: (node) => appended.push(node) },
 }
@@ -136,6 +141,7 @@ assert('seat declares a locale namespace', seat.locale === 'settings.historyLog'
 assert('seat label resolves through the Host locale seat', seat.label?.() === 'History Log', seat.label?.())
 assert('locale dictionary was registered with the Host', localeFace.registered === 'settings.historyLog')
 assert('theme style tag was appended once', appended.length === 1 && /--dsw-alias-label-primary/.test(appended[0].textContent))
+const css = appended[0].textContent
 
 // --- 3. Host locale dict keeps the Chinese keys -----------------------------
 const zhDict = {}; const enDict = {}
@@ -145,6 +151,7 @@ api.apply({
   get: (name) => (name === 'locale' ? { register: (ns, dict) => { Object.assign(zhDict, dict.zh); Object.assign(enDict, dict.en); return () => {} }, bind: () => zh, getLocale: () => ({ active: 'zh' }) } : null),
   slots: { inject: (k, cb) => { cb(); return () => {} }, register: () => () => {} },
 })
+assert('applying twice still leaves exactly one style tag', appended.length === 1)
 assert('zh dictionary returns the Chinese source text', zhDict['启用自动注入'] === '启用自动注入')
 assert('en dictionary translates every Chinese key', Object.keys(enDict).length === Object.keys(zhDict).length && enDict['启用自动注入'] === 'Enable automatic injection')
 const missing = api.__test.FIELDS.filter((f) => !(f.label in zhDict) || !(f.hint in zhDict)).map((f) => f.label)
@@ -173,12 +180,19 @@ assert('validateDraft rejects a blank timeFormat', /时间格式/.test(api.__tes
 assert('validateDraft rejects a non-string timeFormat', /时间格式/.test(api.__test.validateDraft({ ...readyDocument, timeFormat: 5 }, zh) ?? ''))
 assert('validateDraft rejects a non-integer entries', /注入条数/.test(api.__test.validateDraft({ ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, entries: 'ten' } }, zh) ?? ''))
 assert('validateDraft ignores keys the form no longer edits', api.__test.validateDraft({ ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, side: 'middle' } }, zh) === null, String(api.__test.validateDraft({ ...readyDocument, historiesInjection: { ...readyDocument.historiesInjection, side: 'middle' } }, zh)))
+assert('validateDraft ignores a legacy language key from an old document', api.__test.validateDraft({ ...readyDocument, language: 'cn' }, zh) === null && api.__test.validateDraft({ ...readyDocument, language: 'auto' }, zh) === null)
 
 assert('fieldValue falls back for a missing nested field', api.__test.fieldValue({}, fieldById('dir')) === '.historylogs', String(api.__test.fieldValue({}, fieldById('dir'))))
 assert('fieldValue keeps an empty string when the field is empty', api.__test.fieldValue({ dir: '' }, fieldById('dir')) === '')
 assert('fieldValue reads a nested boolean', api.__test.fieldValue(readyDocument, fieldById('enabled')) === true)
 assert('fieldValue reads a flat string', api.__test.fieldValue(readyDocument, fieldById('timeFormat')) === 'HH:MM:SS')
-assert('FIELDS has 14 rows and no header/tail/order row', api.__test.FIELDS.length === 14 && !api.__test.FIELDS.some((field) => ['header', 'tail', 'order', 'side'].includes(field.id)), api.__test.FIELDS.map((field) => field.id).join(','))
+assert('FIELDS has 13 rows and no header/tail/order/side/language row', api.__test.FIELDS.length === 13 && !api.__test.FIELDS.some((field) => ['header', 'tail', 'order', 'side', 'language'].includes(field.id)), api.__test.FIELDS.map((field) => field.id).join(','))
+assert('GROUPS lists the four UI groups in order', JSON.stringify(api.__test.GROUPS.map((group) => group.id)) === '["inject","read","access","search"]', api.__test.GROUPS.map((group) => group.id).join(','))
+assert('security fields live in the access group', fieldById('guard')?.group === 'access' && fieldById('allowSubagents')?.group === 'access')
+assert('no language field or group remains', fieldById('language') === undefined && !api.__test.GROUPS.some((group) => group.id === 'general'))
+for (const key of ['通用', '语言', '自动', '中文', 'English', '只能是 auto / zh / en', '三种选择：auto 跟随系统语言（zh* 为中文，其余为英文），zh 固定中文，en 固定英文；只影响插件自身的输出（工具描述、注入前言、错误与渲染），本面板跟随宿主界面语言。']) {
+  assert(`TEXT no longer carries the language key ${JSON.stringify(key.slice(0, 12))}`, !(key in T), key.slice(0, 20))
+}
 
 // --- 5. render: native Host form already decodable ---------------------------
 const formValue = {
@@ -198,7 +212,7 @@ const useNative = (selector) => selector(nativeForm.getSnapshot())
 
 const section = api.__test.Section
 const html = renderToString(createElement(section, { t: zh, useNative, form: nativeForm, resolveForm: () => nativeForm }))
-for (const text of ['历史日志', '自动历史注入', '启用自动注入', '流水读取', '搜索', '时区', '恢复默认', '配置来源', '宿主设置服务']) {
+for (const text of ['历史日志', '自动历史注入', '启用自动注入', '流水读取', '安全与访问', '搜索', '时区', '恢复默认', '配置来源', '宿主设置服务']) {
   assert(`render contains “${text}”`, html.includes(text))
 }
 assert('render hides the loading spinner once the Host form is ready', !html.includes('加载中…'))
@@ -207,7 +221,12 @@ assert('render marks the guard switch off', /aria-checked="false"/.test(html))
 assert('render paints numbers from the Host document', html.includes('value="10"'))
 assert('render paints the text inputs with the Host values', html.includes('value=".historylogs"') && html.includes('value="HH:MM:SS"'))
 // 顺序控件跟宿主设置页一致：pill 按钮 + Menu，而不是原生 <select>（原生下拉会走系统弹窗，套不上主题）。
-assert('render draws every settings group', ['自动历史注入', '流水读取', '搜索'].every((label) => html.includes(label)))
+assert('render draws every settings group', ['自动历史注入', '流水读取', '安全与访问', '搜索'].every((label) => html.includes(label)) && !html.includes('通用'))
+assert('render draws one hl-card per group', (html.match(/class="hl-card"/g) ?? []).length === 4, String((html.match(/class="hl-card"/g) ?? []).length))
+assert('every card has a header and an h3 title', (html.match(/class="hl-cardHeader"/g) ?? []).length === 4 && (html.match(/<h3 class="hl-cardTitle">/g) ?? []).length === 4)
+assert('render no longer uses the legacy group classes', !html.includes('hl-group') && !html.includes('hl-groupTitle'))
+assert('boolean rows use the toggle layout', html.includes('hl-row hl-rowToggle'))
+assert('render has no segmented radiogroup or segment classes', !html.includes('radiogroup') && !html.includes('role="radio"') && !html.includes('hl-seg') && !html.includes('>语言<'))
 assert('render uses no native <select> (Host menu styling only)', !html.includes('<select'))
 assert('the only footer action is 恢复默认 (no Save button)', html.includes('恢复默认') && !/>保存</.test(html) && !html.includes('放弃修改') && !html.includes('重新加载'))
 // 一个 class 属性可能带多个类名（如 textarea 的「hl-input hl-textarea」），要拆开看。
@@ -217,6 +236,31 @@ const usedClasses = [...new Set((html.match(/class="([^"]+)"/g) ?? [])
   .filter((name) => name.startsWith('hl-')))]
 const missingClasses = usedClasses.filter((name) => !appended[0].textContent.includes(`.${name}{`))
 assert('every class used in the tree is declared in the stylesheet', missingClasses.length === 0, missingClasses.join(','))
+assert('styles contain the reference page/card/toggle rules', ['max-width:880px', 'padding-bottom:40px', 'font-size:21px', 'font-weight:650', '.hl-card{', '.hl-cardHeader{', '.hl-cardTitle{', '.hl-rowToggle{'].every((needle) => css.includes(needle)))
+assert('segment styles are gone (no .hl-seg* rules)', !css.includes('.hl-seg'), (css.match(/\.hl-seg[^,{]*/g) ?? []).join(','))
+assert('styles add no legacy group rules', !css.includes('.hl-group{') && !css.includes('.hl-groupTitle{'))
+assert('styles never use the reference plugin private accent variables', !css.includes('--dshcu-'))
+const hardCodedColors = css.match(/#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla)\(/g) ?? []
+assert('styles use no hard-coded colors', hardCodedColors.length === 0, hardCodedColors.join(','))
+const cssVars = [...css.matchAll(/var\((--[a-zA-Z0-9-]+)/g)].map((match) => match[1])
+assert('every CSS variable is a Host --dsw-* token', cssVars.length > 0 && cssVars.every((name) => name.startsWith('--dsw-')), cssVars.filter((name) => !name.startsWith('--dsw-')).join(','))
+assert('the single style tag carries the nav icon mask rules', css.includes('[data-dsh-history-log-settings-nav]::before') && css.includes('mask:url("data:image/svg+xml,'))
+
+assert('segmentStep and LanguageRow are no longer exported', api.__test.segmentStep === undefined && api.__test.LanguageRow === undefined)
+
+// --- 5c. panel locale helpers still follow the Host locale face --------------
+assert('detectLocale follows the Host locale face (en / zh)', api.__test.detectLocale({ getLocale: () => ({ active: 'en' }) }) === 'en' && api.__test.detectLocale({ getLocale: () => ({ active: 'zh-CN' }) }) === 'zh')
+assert('detectLocale falls back through <html lang>', (() => {
+  const previous = globalThis.document.documentElement
+  globalThis.document.documentElement = { lang: 'zh-CN' }
+  try {
+    return api.__test.detectLocale({}) === 'zh' && api.__test.detectLocale(null) === 'zh'
+  } finally {
+    if (previous === undefined) delete globalThis.document.documentElement
+    else globalThis.document.documentElement = previous
+  }
+})())
+assert('makeTranslator translates through the live Host language', api.__test.makeTranslator({ getLocale: () => ({ active: 'en' }) })('历史日志') === 'History Log' && api.__test.makeTranslator({ getLocale: () => ({ active: 'zh' }) })('历史日志') === '历史日志')
 
 // --- 6. render: no Host form and no endpoint yet -> visible failure ----------
 const httpFailing = renderToString(createElement(section, { t: zh, useNative: (selector) => selector({ status: 'unavailable' }) }))
@@ -227,6 +271,21 @@ assert('render without any channel starts in the loading state', httpFailing.inc
 const htmlEn = renderToString(createElement(section, { t: en, useNative, form: nativeForm, resolveForm: () => nativeForm }))
 assert('English render translates the heading', htmlEn.includes('History Log') && !htmlEn.includes('自动历史注入'))
 assert('English render keeps the numbers', htmlEn.includes('value="10"'))
+assert('English render translates the four group labels', ['Automatic history injection', 'Records and reading', 'Security and access', 'Search'].every((label) => htmlEn.includes(label)) && !htmlEn.includes('General'))
+assert('English render has no language control', !htmlEn.includes('radiogroup') && !htmlEn.includes('hl-seg') && !htmlEn.includes('Language<') && !htmlEn.includes('Three choices'))
+assert('English render still paints all 13 fields', api.__test.FIELDS.every((field) => htmlEn.includes(en(field.label))))
+const legacyLanguageForm = {
+  getSnapshot: () => ({ status: 'ready', value: { ...formValue, language: 'zh' }, writable: true, revision: 3 }),
+  subscribe: () => () => {},
+  mutate: async () => true,
+}
+const htmlLegacy = renderToString(createElement(section, {
+  t: zh,
+  useNative: (selector) => selector(legacyLanguageForm.getSnapshot()),
+  form: legacyLanguageForm,
+  resolveForm: () => legacyLanguageForm,
+}))
+assert('a legacy language value in the Host document paints no language control and breaks nothing', !htmlLegacy.includes('radiogroup') && htmlLegacy.includes('自动历史注入') && htmlLegacy.includes('value="10"'))
 
 // --- 8. HTTP transport: success, Host error text, non-JSON ------------------
 const responses = {
